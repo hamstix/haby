@@ -4,7 +4,9 @@
 > under [ADR-071](../adr/0071-direct-plans-and-workload-adoption.md). Use the
 > [current planning and commit guide](alpha-operator-local.md#durable-planning-single-database-pilot)
 > and the [acquisition guide](staged-resource-acquisition.md#public-operator-sequence)
-> for current commands and request shapes.
+> for current commands and request shapes. The initial limits below describe
+> the original #229 flow. For additions, updates, withdrawals and the first or
+> last Workload, see [Change an installed release](alpha-operator-local.md#change-an-installed-release).
 
 `habyctl deployment generation submit <deployment-id> <generation>` asks the
 operator Host to submit an exact already accepted generation. The operator-admin
@@ -21,16 +23,15 @@ habyctl deployment generation submit <deployment-id> <generation> -o json
 habyctl deployment generation get <deployment-id> <generation> -o json
 ```
 
-Separate [readiness wait and expired-observation resume](233-operator-readiness-observation.md) use one operator RPC each and never restart submission or advance AppliedGeneration.
+Separate [readiness wait and expired-observation resume](233-operator-readiness-observation.md) use one operator RPC each. Neither restarts submission. Wait can record Applied
+after the Host verifies readiness and retirement.
 
-For the first Workload addition to a fully applied Resource-only deployment, use
-`--expected-generation <fully-applied-generation>` when creating the ChangeSet.
-Only those two #227 shapes are supported. The entire Resource set must be unchanged
-with original reuse proof; no new, retained or reintroduced Resource is admitted.
+The original #227 flow supported initial Workloads and the first Workload
+addition to a fully applied Resource-only deployment with unchanged Resources.
+Current direct Plans can include supported Resource transitions.
 Unconfigured Workloads create no Haby account, binding, publication or token mount.
 Configured Workloads use the exact selected documents and frozen delivery settings.
-Unsupported settings, updates, #209 static Profile secret projections and companion
-objects continue to refuse.
+Review each changed Workload and its exact object targets before Commit.
 
 The sequential server path establishes genuine ResourcesReady evidence, prepares
 all exact documents, confirms all required stable runtime identities, publishes the
@@ -48,12 +49,12 @@ and validated confirmation for the complete accepted target set. It never means 
 successful prefix, Kubernetes readiness or business health. Unknown/invalid saved
 confirmation proof stops mutation before any new preparation or effect; GET may
 still return a safe unknown projection. Skipping confirmed work validates its
-original immutable receipt rather than trusting a Succeeded state label. AppliedGeneration stays
-null or at its previous value. Public wait/resume, retirement and batch observation
-are separate future slices; no background worker continues this request.
+original immutable receipt. Submit leaves AppliedGeneration at its previous
+value or null. Use Wait to check readiness and retirement. No background
+worker continues this request.
 
 After a lost/canceled response, inspect the exact generation. An explicit repeat
-uses its saved documents, identity, publication intent and CREATE journal. A committed
+uses its saved documents, identity, publication intent and operation journal. A committed
 dispatch marker never allows another write: the existing action-specific observation
 path may confirm that original effect. Missing, foreign or conflicting observations
 stop submission; name equality cannot authorize adoption or recreation. A request

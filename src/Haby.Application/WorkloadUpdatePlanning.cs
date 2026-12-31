@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -12,6 +13,8 @@ internal interface IInternalWorkloadUpdatePlanner
     DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string targetVersion, string intent, string receipt, DurablePlanningInputs? applied) =>
         applied is null ? CaptureUpdate(previous, target, targetVersion, intent, receipt) : throw new InvalidDataException("Retained companion baseline unavailable.");
     CorrectiveReplicaDelta? SupersedingReplicas(DurableActionPayload delta, WorkloadMaintenanceBaseline scale) => null;
+    bool SupportsDisjointResourceRelease(DurablePlanningInputs source, DurablePlanningInputs target,
+        WorkloadComposition release, IReadOnlyList<string> removed, IReadOnlyList<string> restored) => false;
     bool SameDeploymentSettings(InternalActionContext previous, DurablePlanningInputs target, string targetVersion) => false;
     bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
         string receipt, InternalPreparedRuntime runtime) => false;
@@ -29,6 +32,40 @@ internal enum WorkloadUpdateRefusal { BaselineUnavailable, InputChanged, Evidenc
 internal sealed class WorkloadUpdateRefusedException(WorkloadUpdateRefusal reason) : Exception("Workload update planning refused.")
 {
     internal WorkloadUpdateRefusal Reason { get; } = reason;
+}
+
+// A shared declaration key identifies a candidate for comparison only. Ownership, physical
+// identity, delivery and the exact operation still require their own proofs.
+internal sealed record WorkloadComposition(ImmutableArray<ProviderInput.Workload> Added,
+    ImmutableArray<ProviderInput.Workload> Shared, ImmutableArray<ProviderInput.Workload> Removed)
+{
+    internal bool ProvisionedTransition { get; init; }
+    internal static WorkloadComposition Compare(IEnumerable<ProviderInput.Workload> previous, IEnumerable<ProviderInput.Workload> applied,
+        IEnumerable<ProviderInput.Workload> proposed, IEnumerable<ProviderInput.Workload> selected)
+    {
+        var before = Verified(previous, applied);
+        var after = Verified(proposed, selected);
+        return new(Ordered(after.Except(before)), Ordered(before.Intersect(after)), Ordered(before.Except(after)));
+
+        static HashSet<ProviderInput.Workload> Verified(IEnumerable<ProviderInput.Workload> declared, IEnumerable<ProviderInput.Workload> observed)
+        {
+            var subjects = Unique(declared);
+            if (!subjects.SetEquals(Unique(observed))) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
+            return subjects;
+        }
+
+        static HashSet<ProviderInput.Workload> Unique(IEnumerable<ProviderInput.Workload> roster)
+        {
+            var subjects = new HashSet<ProviderInput.Workload>();
+            foreach (var subject in roster)
+                if (subject is not { Component: not null, Id: not null } || subjects.Count >= 512 || !subjects.Add(subject))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
+            return subjects;
+        }
+
+        static ImmutableArray<ProviderInput.Workload> Ordered(IEnumerable<ProviderInput.Workload> values) =>
+            [.. values.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal)];
+    }
 }
 
 // Generic persisted authority: adapter data remains in typed, versioned payloads.
@@ -144,10 +181,197 @@ internal sealed record WorkloadHandoffBoundary(Guid? Execution, DateTimeOffset? 
 internal sealed record WorkloadIncompleteSupersession(Guid Plan, string Fingerprint, Guid Checkpoint, string CheckpointHash,
     long CheckpointGeneration, string CheckpointFingerprint, PositiveNeverDispatchedInitial[] InitialMembers, CorrectivePreparation[] Preparations,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkloadHandoffBoundary? Handoff = null);
+internal sealed record WorkloadAddition(WorkloadAdoptionMember Member, DurableActionPayload Proof, string[] PrepareDocuments,
+    InternalManagedTarget Target, string[] ActionPins)
+{
+    internal void RequireHandler(string role, IInternalActionHandler handler)
+    {
+        // The takeover handler calls its Deployment phase "target". The frozen
+        // acquisition and its action pin always use the physical object role.
+        if (role == "target" && handler.AdoptionEffectRole == "target" && new WorkloadAdoptionIntent([Member]).RequiresDependencies)
+            role = "deployment";
+        var index = Array.FindIndex(Member.Objects, item => item.Role == role);
+        if (index < 0 || ActionPins.Length != Member.Objects.Length || handler.UpdatesObject ||
+            handler is IInternalDeletionHandler || ActionPins[index] != Pin(role, handler.Contract, handler.ObservationRecovery))
+            throw new InvalidDataException("Action handler differs from the accepted addition.");
+    }
+
+    internal static string Pin(string role, InternalActionContract contract, bool observationRecovery) =>
+        ResourcesReadyCheckpointCodec.Hash("workload-addition/v1|" + role + "|" + (observationRecovery ? "observe|" : "manual|") +
+            JsonSerializer.Serialize(contract, WorkloadUpdateMetadata.Default.InternalActionContract));
+}
+internal sealed record WorkloadObjectTarget(string Scope, string Kind, string Name, string Identity);
+internal sealed record WorkloadRemovalFact(string Role, long OriginGeneration, string Operation, Guid Attempt, Guid? Observation,
+    string Contract, int Format, string ReceiptHash, bool Retired)
+{
+    public WorkloadObjectTarget? Target { get; init; }
+}
+internal sealed record WorkloadRemoval(string Component, string Workload, Guid ManagedIdentity, Guid Provider, long Configuration,
+    InternalManagedTarget Target, CorrectiveConfirmedObject Confirmation, WorkloadRemovalFact[] Facts, WorkloadMaintenanceBaseline? Maintenance)
+{
+    public required Guid PlacementId { get; init; }
+    public required DurableActionPayload Observation { get; init; }
+}
+
+internal interface IInternalRemovalPlanner
+{
+    void ValidateRemovalObservation(ConfirmedWorkloadFact fact, DurableActionPayload observation);
+    Task<DurableActionPayload> ObserveRemovalAsync(InternalActionContext context, WorkloadMaintenanceBaseline? maintenance,
+        WorkloadObjectTarget[] targets, WorkloadUpdateObject[] active, CancellationToken token);
+}
+// The operation key is scoped to the new generation. Its member also pins the
+// exact original physical action, so reusing the logical name never reuses a key.
+internal sealed record WorkloadDeletion(WorkloadRemoval Owner, WorkloadRemovalFact Origin)
+{
+    internal ProviderInput.Workload Subject => new(ManifestLocalId.Create(Owner.Component), ManifestLocalId.Create(Owner.Workload));
+    internal string Member => "retire:" + Origin.Attempt.ToString("N");
+    internal string Request => WorkloadAdoptionAction.Request(Subject, Member);
+    internal string Operation => "effect-" + Request;
+}
+
+internal sealed record WorkloadRelease(WorkloadAddition[] Added, WorkloadRemoval[] Removed)
+{
+    // Count subjects, never their objects, attempts or retained peer deliveries.
+    internal int? RemovedWorkloads => Removed.Length == 0 ? null : Removed.Length;
+
+    internal WorkloadAddition? Addition(ProviderInput.Workload subject) =>
+        Added.SingleOrDefault(item => item.Member.Component == subject.Component.Value && item.Member.Workload == subject.Id.Value);
+
+    internal IEnumerable<WorkloadDeletion> Deletions() => Removed.SelectMany(removal =>
+        removal.Facts.Where(fact => !fact.Retired && fact.Role != "primary-action")
+            .Select(fact => new WorkloadDeletion(removal, fact)));
+
+    internal void Validate(WorkloadUpdateDocument document)
+    {
+        if (document.Applied is not { Kind: WorkloadAppliedBaselineKind.Workload } applied ||
+            document.SupersededIncomplete is not null || document.ReplacedDesiredGeneration is not null ||
+            document.TargetGeneration != applied.Generation + 1 || Added is not { Length: <= 512 } || Removed is not { Length: <= 512 } ||
+            Added.Length + Removed.Length == 0 || document.Members.Length + Added.Length > 512 || document.Members.Length + Removed.Length > 512)
+            throw Invalid();
+
+        var identities = document.Members.Select(item => item.ManagedIdentity).ToHashSet();
+        var subjects = document.Members.Select(item => (item.Component, item.Workload)).ToHashSet();
+        if (identities.Count != document.Members.Length) throw Invalid();
+        foreach (var addition in Added)
+        {
+            if (addition is not { Member: { } member, PrepareDocuments: { Length: <= 512 } documents } ||
+                addition.Target is not { Contract.Length: > 0 and <= 128, Format: > 0, Payload.Length: > 0 and <= 16384 } target ||
+                string.IsNullOrWhiteSpace(target.Contract) || Encoding.UTF8.GetByteCount(target.Contract) > 128 ||
+                string.IsNullOrWhiteSpace(target.Payload) || Encoding.UTF8.GetByteCount(target.Payload) > 16384 ||
+                !subjects.Add((member.Component, member.Workload)) || !ValidPayload(addition.Proof) ||
+                member.Objects is null || member.Objects.Any(item => item is null) ||
+                addition.ActionPins is not { } pins || pins.Length != member.Objects.Length ||
+                pins.Any(pin => !InitialRetirementInventory.Hash(pin)) || pins.Distinct(StringComparer.Ordinal).Count() != pins.Length ||
+                !documents.SequenceEqual(documents.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)))
+                throw Invalid();
+            try
+            {
+                var checkedMember = new WorkloadAdoptionIntent([member]).Members[0];
+                if (!member.Objects.SequenceEqual(checkedMember.Objects) ||
+                    !member.Objects.Any(item => item.Role == "deployment") ||
+                    member.Objects.Any(item => item.Action is not (AdoptionObjectAction.Create or AdoptionObjectAction.Adopt)))
+                    throw Invalid();
+                foreach (var documentId in documents) _ = ManifestLocalId.Create(documentId);
+            }
+            catch (ArgumentException) { throw Invalid(); }
+        }
+        var factCount = 0;
+        var targets = new HashSet<(Guid Provider, string Scope, string Kind, string Name)>();
+        var objects = new HashSet<(Guid Provider, string Identity)>();
+        var attempts = new HashSet<Guid>();
+        var operations = new HashSet<(long, string)>();
+        foreach (var removal in Removed)
+        {
+            if (removal is not { Facts: { Length: > 0 and <= 1536 } facts } || (factCount += facts.Length) > 1536 ||
+                !ValidPayload(removal.Observation) ||
+                !subjects.Add((removal.Component, removal.Workload)) || !identities.Add(removal.ManagedIdentity) ||
+                removal.ManagedIdentity == Guid.Empty || removal.PlacementId == Guid.Empty || removal.Provider == Guid.Empty || removal.Configuration < 1 ||
+                removal.Target is not { Contract.Length: > 0 and <= 256, Format: > 0, Payload.Length: > 0 and <= 1048576 } ||
+                removal.Confirmation is not { Identity.Length: > 0 and <= 256, Image.Length: > 0 and <= 2048 } ||
+                removal.Maintenance is { Valid: false } || removal.Maintenance is { } held &&
+                    (held.Uid != removal.Confirmation.Identity || held.Generation > applied.Generation) ||
+                facts.FirstOrDefault(item => item?.Role == "primary-action") is not { } primary ||
+                facts.FirstOrDefault(item => item?.Role == "deployment") is not { } deployment ||
+                deployment with { Role = primary.Role, Format = 0, Target = null } != primary ||
+                deployment.Target?.Identity != removal.Confirmation.Identity ||
+                facts.Any(item => item is null || item.Role is not { Length: > 0 and <= 128 } || item.OriginGeneration < 1 ||
+                    item.OriginGeneration > applied.Generation || item.Operation is not { Length: > 0 and <= 256 } ||
+                    item.Attempt == Guid.Empty || item.Observation == Guid.Empty || item.Contract is not { Length: > 0 and <= 256 } ||
+                    (item.Role == "primary-action" ? item.Format != 0 : item.Format < 1) ||
+                    item.Retired && !item.Role.StartsWith("adopted-", StringComparison.Ordinal) ||
+                    !InitialRetirementInventory.Hash(item.ReceiptHash)) ||
+                !facts.Select(item => item.Role).SequenceEqual(facts.Select(item => item.Role).Distinct().Order(StringComparer.Ordinal)))
+                throw Invalid();
+            foreach (var fact in facts)
+            {
+                if (fact.Role != "primary-action" && (!attempts.Add(fact.Attempt) ||
+                    !operations.Add((fact.OriginGeneration, fact.Operation)))) throw Invalid();
+                if (fact.Retired || fact.Role == "primary-action")
+                {
+                    if (fact.Target is not null) throw Invalid();
+                    continue;
+                }
+                if (fact.Target is not { } target || !ValidPart(target.Scope) || !ValidPart(target.Kind) ||
+                    !ValidPart(target.Name) || !ValidPart(target.Identity) ||
+                    !targets.Add((removal.Provider, target.Scope, target.Kind, target.Name)) ||
+                    !objects.Add((removal.Provider, target.Identity))) throw Invalid();
+            }
+            static bool ValidPart(string value) => value is { Length: > 0 and <= 256 } &&
+                !value.Any(c => char.IsControl(c) || char.IsWhiteSpace(c));
+            try { _ = ManifestLocalId.Create(removal.Component); _ = ManifestLocalId.Create(removal.Workload); }
+            catch (ArgumentException) { throw Invalid(); }
+        }
+        var removed = Removed.ToDictionary(item => item.ManagedIdentity);
+        var bindings = new Dictionary<Guid, WorkloadUpdateBinding>();
+        var permissions = new HashSet<Guid>();
+        var revisions = new HashSet<(Guid Binding, Guid Revision)>();
+        var requests = new HashSet<string>(StringComparer.Ordinal);
+        var receipts = new HashSet<Guid>();
+        foreach (var binding in document.RetainedBindings)
+            if (binding is null || binding.Id == Guid.Empty || binding.Token == Guid.Empty ||
+                !identities.Contains(binding.ManagedIdentity) || !bindings.TryAdd(binding.Id, binding))
+                throw Invalid();
+        var bound = bindings.Values.Select(item => item.ManagedIdentity).ToHashSet();
+        if (bound.Count != bindings.Count ||
+            Removed.Any(member => bound.Contains(member.ManagedIdentity) != member.Facts.Any(fact => fact.Role == "runtime-identity")) ||
+            document.RetainedObjects.Any(item => item is null || !identities.Contains(item.ManagedIdentity) ||
+                removed.TryGetValue(item.ManagedIdentity, out var owner) && !owner.Facts.Any(fact => fact.Role == item.Role)) ||
+            document.RetainedObjects.Select(item => (item.ManagedIdentity, item.Role)).Distinct().Count() != document.RetainedObjects.Length)
+            throw Invalid();
+
+        foreach (var item in document.RetainedPublications.Concat(document.ObsoletePublications))
+            if (item is null || !bindings.TryGetValue(item.Binding, out var binding) || binding.Token != item.BindingToken ||
+                item.Permission == Guid.Empty || item.Revision == Guid.Empty || item.PermissionToken == Guid.Empty ||
+                string.IsNullOrWhiteSpace(item.Request) || item.Request.Length > 128 || !requests.Add(item.Request) ||
+                item.Receipt == Guid.Empty || !receipts.Add(item.Receipt) || !InitialRetirementInventory.Hash(item.ReceiptHash) ||
+                item.OriginHash is not null && !InitialRetirementInventory.Hash(item.OriginHash) ||
+                !permissions.Add(item.Permission) || !revisions.Add((item.Binding, item.Revision)))
+                throw Invalid();
+        if (document.RetainedPublications.Any(item => removed.ContainsKey(bindings[item.Binding].ManagedIdentity)))
+            throw Invalid();
+
+        if (!Added.SequenceEqual(Added.OrderBy(x => x.Member.Component, StringComparer.Ordinal).ThenBy(x => x.Member.Workload, StringComparer.Ordinal)) ||
+            !Removed.SequenceEqual(Removed.OrderBy(x => x.Component, StringComparer.Ordinal).ThenBy(x => x.Workload, StringComparer.Ordinal)))
+            throw Invalid();
+
+        static bool ValidPayload(DurableActionPayload? payload) => payload is { Format.Length: > 0 and <= 256, Json.Length: > 0 and <= 1048576 };
+        static InvalidDataException Invalid() => new("Invalid Workload release inventory.");
+    }
+}
+
 internal sealed record WorkloadUpdateDocument(int Version, Guid Deployment, long TargetGeneration, WorkloadAppliedBaseline? Applied, WorkloadUpdateMember[] Members,
     WorkloadUpdateObject[] RetainedObjects, WorkloadUpdateBinding[] RetainedBindings,
     WorkloadUpdatePublication[] RetainedPublications, WorkloadUpdatePublication[] ObsoletePublications)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkloadRelease? Release { get; init; }
+    internal static bool EmptyAfterWithdrawal(WorkloadUpdateDocument? update) =>
+        update is
+        {
+            Members.Length: 0, Applied.Kind: WorkloadAppliedBaselineKind.Workload,
+            Release: { Added.Length: 0, Removed.Length: > 0 }, SupersededIncomplete: null, ReplacedDesiredGeneration: null
+        } &&
+        update.TargetGeneration == update.BaselineGeneration + 1;
     [JsonIgnore] public long BaselineGeneration => Applied?.Generation ?? throw new InvalidDataException("Applied Workload baseline unavailable.");
     [JsonIgnore] public Guid Plan => Applied?.Plan ?? throw new InvalidDataException("Applied Workload baseline unavailable.");
     [JsonIgnore] public string Fingerprint => Applied?.Fingerprint ?? throw new InvalidDataException("Applied Workload baseline unavailable.");
@@ -191,7 +415,7 @@ internal sealed class WorkloadUpdateInventory
                 (document.ReplacedDesiredGeneration is null ? document.TargetGeneration > applied.Generation + 1 :
                     document.ReplacedDesiredGeneration <= applied.Generation || document.TargetGeneration != document.ReplacedDesiredGeneration + 1) ||
                 applied.Kind == WorkloadAppliedBaselineKind.ResourceOnly && document.SupersededIncomplete is null : document.SupersededIncomplete is null) ||
-            document.Members is not { Length: <= 512 } || document.Members.Length == 0 && document.SupersededIncomplete is null ||
+            document.Members is not { Length: <= 512 } || document.Members.Length == 0 && document.SupersededIncomplete is null && document.Release is null ||
             document.RetainedObjects is not { Length: <= 1024 } ||
             document.RetainedBindings is not { Length: <= 512 } || document.RetainedPublications is not { Length: <= 512 } || document.ObsoletePublications is null || document.ObsoletePublications.Length > (document.SupersededIncomplete is null ? 512 : 1024) ||
             document.Members.Any(x => x.ManagedIdentity == Guid.Empty || x.Attempt == Guid.Empty || x.Delta is null || x.PrepareDocuments is null ||
@@ -236,6 +460,7 @@ internal sealed class WorkloadUpdateInventory
                     companions.Select(item => item.Member).Distinct(StringComparer.Ordinal).Count() != companions.Length)) ||
             document.Members.Select(x => (x.Component, x.Workload)).Distinct().Count() != document.Members.Length)
             throw new InvalidDataException("Invalid Workload update inventory.");
+        document.Release?.Validate(document);
         if (document.SupersededIncomplete is { } pending && (document.ReplacedDesiredGeneration is not > 0 ||
             document.TargetGeneration != document.ReplacedDesiredGeneration + 1 ||
             pending.Plan == Guid.Empty || !ValidFingerprint(pending.Fingerprint) || pending.Checkpoint == Guid.Empty || !InitialRetirementInventory.Hash(pending.CheckpointHash) ||
@@ -288,5 +513,6 @@ internal sealed class WorkloadUpdateInventory
 
 [JsonSourceGenerationOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true)]
+[JsonSerializable(typeof(InternalActionContract))]
 [JsonSerializable(typeof(WorkloadUpdateDocument))]
 internal partial class WorkloadUpdateMetadata : JsonSerializerContext;

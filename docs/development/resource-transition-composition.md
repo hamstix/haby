@@ -113,7 +113,9 @@ refused. This comparison remains stable after Commit. Plan/Check/Commit revalida
 baseline. Execute verifies each coupled group atomically; completed independent
 groups remain durable, while the new generation cannot be delivered until all groups
 and reused Resources are confirmed. Original Resource authority and credentials remain
-unchanged. Initial mixed admission uses the same protected groups and is described below. Workloads/UPDATE/removal remain excluded.
+unchanged. Initial mixed admission uses the same protected groups and is described below. This Resource acquisition path excludes Workload updates and removals.
+For an installed release, see [Change an installed release](alpha-operator-local.md#change-an-installed-release)
+for the separate rules on reuse, new operations and withdrawal.
 
 A pre-Commit staged correction names the predecessor request and explicit expected
 absence of its committed attempt using `ResourceImportCorrection`. Creating/staging

@@ -276,6 +276,40 @@ public sealed partial class CliLoopbackTests
             Calls.Add("submit");
             Assert.Equal(Deployment, request.DeploymentId);
             Assert.Equal(7, request.Generation);
+            if (Scenario.StartsWith("withdraw-pending", StringComparison.Ordinal))
+            {
+                var progress = SubmittedProgress();
+                progress.Submission = "partial";
+                progress.ClearSubmittedId();
+                if (Scenario != "withdraw-pending-missing")
+                    progress.RemovedWorkloads = Scenario == "withdraw-pending-changed" ? 2 : 1;
+                progress.AppliedGeneration = 6;
+                if (Scenario == "withdraw-pending-foreign") progress.Generation++;
+                if (Scenario == "withdraw-pending-source") progress.AppliedGeneration--;
+                if (Scenario == "withdraw-pending-empty") progress.ClearAppliedGeneration();
+                if (Scenario == "withdraw-pending-subject") progress.Members[0].Workload = "other";
+                if (Scenario == "withdraw-pending-retained") progress.RetainedWorkloads++;
+                if (Scenario == "withdraw-pending-none")
+                {
+                    progress.Members.Clear();
+                    progress.Total = progress.Completed = 0;
+                }
+                if (Scenario == "withdraw-pending-early") progress.SubmittedId = Plan;
+                if (Scenario == "withdraw-pending-checkpoint") progress.ResourcesReadyId = Plan;
+                if (Scenario == "withdraw-pending-unconfirmed")
+                {
+                    progress.Completed = 0;
+                    progress.Members[0].Submission = "pending";
+                }
+                return Task.FromResult(new WorkloadSubmissionReply
+                {
+                    Outcome = "stopped",
+                    Progress = progress,
+                    Stage = Scenario == "withdraw-pending-stage" ? "Documents" : "Deployment",
+                    RequiresInspection = Scenario == "withdraw-pending-inspection",
+                    Reason = "release-readiness-pending"
+                });
+            }
             if (Scenario == "interrupted") return Task.FromResult(new WorkloadSubmissionReply
             {
                 Outcome = "stopped",

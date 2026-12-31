@@ -89,6 +89,36 @@ internal sealed partial class InternalDurableActions
             if (retainedEvidenceBytes > 2097152) return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
             observations.Add(new(member.Subject, observed));
         }
+        if (graph.WorkloadUpdate?.Document.Release is { Removed.Length: > 0 })
+        {
+            WithdrawalVacancy[] withdrawals;
+            await using (var snapshot = await contexts.CreateDbContextAsync(token))
+            {
+                await using var tx = await snapshot.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+                withdrawals = await ReadWithdrawalVacanciesAsync(snapshot, source,
+                    call.Set.Checkpoint ?? throw new InvalidDataException("Submission checkpoint missing."), token);
+                await tx.RollbackAsync(token);
+            }
+            foreach (var vacancy in withdrawals)
+            {
+                var calls = vacancy.Handler.VacancyCalls(vacancy.Context.Deletion!.Step, options);
+                if (calls < 1 || calls > remainingCalls)
+                    return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
+                remainingCalls -= calls;
+                using var read = CancellationTokenSource.CreateLinkedTokenSource(token);
+                read.CancelAfter(TimeSpan.FromMilliseconds(rollout.ReadTimeoutMilliseconds));
+                InternalActionResult observed;
+                try { observed = await vacancy.Handler.ObserveAsync(vacancy.Context, vacancy.Intent, read.Token); }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                { return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" }); }
+                if (read.IsCancellationRequested || observed is not { Outcome: InternalActionOutcome.Confirmed, Receipt: { } receipt } ||
+                    !vacancy.Handler.ValidateReceipt(vacancy.Context, vacancy.Intent, receipt, true))
+                    return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
+                retainedEvidenceBytes += System.Text.Encoding.UTF8.GetByteCount(vacancy.Expected.Observation.Evidence!.Json);
+                if (retainedEvidenceBytes > 2097152) return await CloseUpdateAsync(result with { CompletionReason = "recipient-evidence-incomplete" });
+                observations.Add(vacancy.Expected);
+            }
+        }
         var inactive = UpdateRetirementCompletion.InactiveRetainedWorkloads(source);
         var matchedScales = graph.WorkloadUpdate!.Document.Members.Where(member => member.RetainsDeployment &&
             (member.Maintenance?.StopReference is not null ||
@@ -129,7 +159,7 @@ internal sealed partial class InternalDurableActions
             await using (var db = await contexts.CreateDbContextAsync(token))
             {
                 await using var tx = await db.Database.BeginTransactionAsync(token);
-                var (current, _) = await RequireUpdateClosureAsync(db, call, token, reuse);
+                var (current, _) = await RequireUpdateClosureAsync(db, call, observations, token, reuse);
                 Trace(UpdateCompletionStage.FreshSamples);
                 var fresh = await FreshUpdateProofAsync(db, call, current, token);
                 var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
@@ -155,12 +185,12 @@ internal sealed partial class InternalDurableActions
                 }
             }
             if (inventory.ObsoletePublications.Length > 0) fault?.Invoke(InternalActionFault.AfterRetirementStart);
-            foreach (var obsolete in inventory.ObsoletePublications)
+            foreach (var obsolete in inventory.IncrementalPublications)
             {
                 token.ThrowIfCancellationRequested();
                 await using var db = await contexts.CreateDbContextAsync(token);
                 await using var tx = await db.Database.BeginTransactionAsync(token);
-                var (_, target) = await RequireUpdateClosureAsync(db, call, token, reuse, obsolete);
+                var (_, target) = await RequireUpdateClosureAsync(db, call, observations, token, reuse, obsolete);
                 Trace(UpdateCompletionStage.Revoke);
                 await RetirePermissionAsync(db, source, target ?? throw new InvalidDataException("Obsolete permission missing."), JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor, token);
                 await db.SaveChangesAsync(token); token.ThrowIfCancellationRequested(); await tx.CommitAsync(CancellationToken.None);
@@ -175,7 +205,7 @@ internal sealed partial class InternalDurableActions
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             await using var tx = await db.Database.BeginTransactionAsync(token);
-            var (current, _) = await RequireUpdateClosureAsync(db, call, token, finalReuse);
+            var (current, _) = await RequireUpdateClosureAsync(db, call, observations, token, finalReuse);
             Trace(UpdateCompletionStage.FreshSamples);
             var fresh = await FreshUpdateProofAsync(db, call, current, token);
             var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == source.DeploymentId, token);
@@ -198,6 +228,13 @@ internal sealed partial class InternalDurableActions
                 ?? throw new InvalidDataException("Exact Resource checkpoint unavailable.");
             var submitted = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == current.Checkpoint, token);
             var ready = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == result.SavedReady, token);
+            WithdrawalBoundary? withdrawal = null;
+            if (graph.WorkloadUpdate!.Document.Release is { Removed.Length: > 0 })
+            {
+                var actor = JsonSerializer.Deserialize(call.Request.InputJson, RolloutMetadata.Default.RolloutRequest)!.Actor;
+                withdrawal = await RevokeWithdrawalAccessAsync(db, source, actor, token);
+                await RemoveWithdrawnMembersAsync(db, source, withdrawal, token);
+            }
             Trace(UpdateCompletionStage.Publications);
             var publications = await InitialRetirementCompletion.PublicationsAsync(db, source, token);
             if (graph.HasIncompleteSupersession) await CaptureCorrectiveCompletionObjectsAsync(db, current, token);
@@ -220,7 +257,7 @@ internal sealed partial class InternalDurableActions
             var json = JsonSerializer.Serialize(proof, InitialCompletionMetadata.Default.InitialCompletionProof);
             if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Update completion exceeds checkpoint bound.");
             await ReleaseSupersededScalesAsync(db, current, graph.WorkloadUpdate!.Document, token);
-            var appliedMemberCount = await AppliedMemberFacts.PublishAsync(db, source, owner.AppliedGeneration, current.Members.Select(member => member.Origin).ToArray(), token);
+            var appliedMemberCount = await AppliedMemberFacts.PublishAsync(db, source, owner.AppliedGeneration, current.Members.Select(member => member.Origin).ToArray(), token, withdrawal, resources.Id);
             db.GenerationStageCheckpoints.Add(new()
             {
                 Id = proof.Id,
@@ -234,6 +271,8 @@ internal sealed partial class InternalDurableActions
                 EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(json),
                 ConfirmedAt = proof.At
             });
+            // The empty-roster trigger checks the predecessor before the owner CAS.
+            if (appliedMemberCount == 0) await db.SaveChangesAsync(token);
             if (inputs.Providers.Declaration.Spec.Exports.Count > 0)
                 await ApplicationExportDependencies.LockAsync(db, inputs.Environment, token);
             token.ThrowIfCancellationRequested();
@@ -315,7 +354,7 @@ internal sealed partial class InternalDurableActions
     }
 
     private async Task<(SubmittedSet Set, RevokeTarget? Target)> RequireUpdateClosureAsync(ManifestCatalogDbContext db, ObservationCall call,
-        CancellationToken token, ResourceReuseValidationResult verification, WorkloadUpdatePublication? selected = null)
+        IReadOnlyList<RetirementRecipient> observations, CancellationToken token, ResourceReuseValidationResult verification, WorkloadUpdatePublication? selected = null)
     {
         await DurableAggregateCompletion.LockAsync(db, call.Set.Source.DeploymentId, token);
         Trace(UpdateCompletionStage.ClosureSource);
@@ -341,15 +380,22 @@ internal sealed partial class InternalDurableActions
             {
                 if (frozen.Any(member => member.Maintenance?.StopReference is not null))
                     await RequireUpdateMaintenanceAsync(db, source, graph, token);
-                else await RequireMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied.Value, frozen, token);
+                else await RequireMaintenanceBaselinesAsync(db, owner.Id, inventory.PriorApplied.Value, frozen, token, release: graph.WorkloadUpdate!.Document.Release);
             }
         }
         Trace(UpdateCompletionStage.CaptureSubmitted);
         var set = await CaptureLockedUpdateAsync(db, source, token);
         if (set.Members.Length != inventory.MemberCount || set.Members.Any(x => call.Set.Members.Single(m => m.Subject == x.Subject).Attempt.Id != x.Attempt.Id))
             throw new InvalidDataException("Update attempts changed.");
+        var withdrawn = await UpdateRetirementCompletion.ExpectedVacanciesAsync(db, source, inventory,
+            set.Checkpoint ?? throw new InvalidDataException("Submission checkpoint missing."), token);
+        if (owner.AppliedGeneration != source.Generation)
+            UpdateRetirementCompletion.RequireRecipientOrder(inventory, observations, withdrawn);
         Trace(UpdateCompletionStage.ObsoleteProgress);
-        var target = await RequireObsoleteProgressAsync(db, source, inventory.ObsoletePublications, selected, token);
+        // A completed withdrawal is authenticated by the sealed publication journal.
+        // Deleted bindings cannot be resolved by name or by current grant state.
+        var active = owner.AppliedGeneration == source.Generation ? inventory.IncrementalPublications : inventory.ObsoletePublications;
+        var target = await RequireObsoleteProgressAsync(db, source, active, selected, token);
         Trace(UpdateCompletionStage.RetirementMarker);
         var marker = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Stage == UpdateRetirementCompletion.Started, token);
@@ -360,9 +406,11 @@ internal sealed partial class InternalDurableActions
             if (marker.FormatVersion != 1 || marker.InputFingerprint != source.Fingerprint || marker.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(marker.EvidenceJson) ||
                 start is not { Version: 1 } || start.Deployment != source.DeploymentId || start.Generation != source.Generation ||
                 start.Inventory != inventory.Fingerprint ||
-                !start.Recipients.Select(x => x.Subject).SequenceEqual(set.Targets)) throw new InvalidDataException("Retirement-start mismatch.");
+                start.Ready.Submitted != set.Checkpoint || !inventory.Recipients.Take(inventory.MemberCount).SequenceEqual(set.Targets))
+                throw new InvalidDataException("Retirement-start mismatch.");
+            UpdateRetirementCompletion.RequireRecipientOrder(inventory, start.Recipients, withdrawn);
             await InitialRetirementCompletion.RequireFreshSamplesAsync(db, source, start.Ready, start.Request, token);
-            foreach (var recipient in start.Recipients)
+            foreach (var recipient in start.Recipients.Take(inventory.MemberCount))
             {
                 var member = set.Members.Single(x => x.Subject == recipient.Subject);
                 if (!recipient.Observation.Absent || member.Loaded.Handler is not IInternalRecipientObserver observer ||
@@ -393,7 +441,8 @@ internal sealed partial class InternalDurableActions
     }
 
     private static async Task<RevokeTarget?> RequireObsoleteProgressAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        WorkloadUpdatePublication[] publications, WorkloadUpdatePublication? selected, CancellationToken token)
+        WorkloadUpdatePublication[] publications, WorkloadUpdatePublication? selected, CancellationToken token,
+        List<RevokeTarget>? withdrawal = null)
     {
         if (publications.Length == 0) return null;
         RevokeTarget? target = null;
@@ -421,6 +470,7 @@ internal sealed partial class InternalDurableActions
                     progress.After != InternalRuntimePublication.PermissionState(permission) || permission.Status != "Revoked")
                     throw new InvalidDataException("Retirement progress changed.");
             }
+            withdrawal?.Add(new(obsolete, permission, binding, retired is not null));
             if (obsolete == selected)
                 target = new(obsolete, permission, binding, retired is not null);
         }
@@ -457,6 +507,141 @@ internal sealed partial class InternalDurableActions
             samples.Single(x => x.Subject == member.Subject && x.Ordinal == round && x.AttemptId == member.Attempt.Id).Id)).ToArray();
         var proof = new ReadyProof(1, "RolloutReady", set.Source.DeploymentId, set.Source.Generation, set.Source.Fingerprint, set.Checkpoint!.Value, members);
         await InitialRetirementCompletion.RequireFreshSamplesAsync(db, set.Source, proof, call.Request.Request, token); return proof;
+    }
+
+    internal sealed record WithdrawalBoundary(Guid Transaction, Guid Plan, string Fingerprint,
+        AppliedMemberFacts.AppliedRoster Prior)
+    {
+        internal WorkloadRelease Require(ManifestCatalogDbContext db, DeploymentGenerationRow source)
+        {
+            var update = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
+            if (db.Database.CurrentTransaction?.TransactionId != Transaction || Plan != source.PlanId ||
+                source.Fingerprint != Fingerprint || source.DeploymentId != Prior.Anchor.DeploymentId ||
+                update?.Release is not { Removed.Length: > 0 } release || update.Applied is null ||
+                update.TargetGeneration != source.Generation || update.BaselineGeneration != Prior.Anchor.Generation ||
+                update.Completion != Prior.Anchor.Id || update.CompletionHash != Prior.Anchor.EvidenceFingerprint ||
+                Prior.PendingIds.Length != release.Added.Length)
+                throw new InvalidDataException("Stale withdrawal boundary.");
+            return release;
+        }
+    }
+
+    internal static async Task RemoveWithdrawnMembersAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        WithdrawalBoundary boundary, CancellationToken token)
+    {
+        var release = boundary.Require(db, source);
+        var ids = release.Removed.Select(member => member.ManagedIdentity).ToArray();
+        var bindingIds = UpdateRetirementCompletion.Inputs(source).WithdrawnBindings.Select(binding => binding.Id).ToArray();
+        var owner = source.DeploymentId;
+        if (await db.WorkloadMaintenanceMembers.AnyAsync(row => ids.Contains(row.ManagedWorkloadId) &&
+            (row.DeploymentId != owner || row.State != "Completed" && row.State != "Refused"), token))
+            throw new InvalidDataException("Pending or foreign maintenance prevents withdrawal.");
+        // Deferred guards require the same transaction to publish the complete
+        // new roster and advance Applied. No journal or manifest is deleted.
+        await db.RuntimeConfigurationPermissions.Where(row => bindingIds.Contains(row.BindingId) && row.Status == "Revoked")
+            .ExecuteDeleteAsync(token);
+        if (await db.RuntimeIdentityBindings.Where(row => bindingIds.Contains(row.Id) && ids.Contains(row.ManagedWorkloadId) &&
+            row.Status == "Revoked").ExecuteDeleteAsync(token) != bindingIds.Length)
+            throw new InvalidDataException("Incomplete runtime binding withdrawal.");
+        await db.WorkloadMaintenanceMembers.Where(row => row.DeploymentId == owner && ids.Contains(row.ManagedWorkloadId))
+            .ExecuteDeleteAsync(token);
+        await db.ManagedObjectStates.Where(row => row.DeploymentId == owner && ids.Contains(row.ManagedWorkloadId))
+            .ExecuteDeleteAsync(token);
+        await db.OwnedObjects.Where(row => row.DeploymentId == owner && ids.Contains(row.ManagedWorkloadId))
+            .ExecuteDeleteAsync(token);
+        if (await db.ManagedWorkloads.Where(row => row.DeploymentId == owner && ids.Contains(row.Id))
+            .ExecuteDeleteAsync(token) != ids.Length)
+            throw new InvalidDataException("Incomplete managed membership withdrawal.");
+    }
+
+    // Only the locked final closure calls this, after fresh recipient proof.
+    // Keep permission and binding receipts durable while the active rows go away.
+    internal async Task<WithdrawalBoundary> RevokeWithdrawalAccessAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        string actor, CancellationToken token)
+    {
+        if (db.Database.CurrentTransaction is null) throw Invalid();
+        PostgreSqlDurableDeploymentPlanner.ValidateActor(actor);
+        await DurableAggregateCompletion.LockAsync(db, source.DeploymentId, token);
+        var verified = await InternalGenerationAuthority.RequireStageReadAsync(db, source, token);
+        var update = DurableOperationGraphCodec.Decode(verified.GraphJson).WorkloadUpdate?.Document ?? throw Invalid();
+        if (update.Release is not { Removed.Length: > 0 } release ||
+            !await db.ApplicationDeployments.AnyAsync(row => row.Id == source.DeploymentId &&
+                row.AppliedGeneration == update.BaselineGeneration && row.DesiredGeneration == source.Generation, token)) throw Invalid();
+        var checkpoints = await db.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId &&
+            row.Generation == source.Generation && row.InputFingerprint == source.Fingerprint && row.FormatVersion == 1 &&
+            (row.Stage == "WorkloadsSubmitted" || row.Stage == "RolloutReady")).ToArrayAsync(token);
+        if (checkpoints.Length != 2 || checkpoints.Any(row => row.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson)))
+            throw Invalid();
+        var submitted = checkpoints.Single(row => row.Stage == "WorkloadsSubmitted");
+        var ready = JsonSerializer.Deserialize(checkpoints.Single(row => row.Stage == "RolloutReady").EvidenceJson,
+            RolloutMetadata.Default.ReadyProof);
+        if (ready is not { Format: 1, Stage: "RolloutReady" } || ready.Submitted != submitted.Id ||
+            ready.Deployment != source.DeploymentId || ready.Generation != source.Generation || ready.InputFingerprint != source.Fingerprint)
+            throw Invalid();
+        var origins = await ReadDeletionOriginsAsync(db, source, release, await SubmittedIntentsAsync(db, source, token), token);
+        var accepted = await UpdateRetirementCompletion.WithdrawalOriginsAsync(db, source, submitted.Id, token);
+        if (origins is null || !origins.SequenceEqual(accepted)) throw Invalid();
+
+        var owner = await db.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == source.DeploymentId, token);
+        var applied = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token) ?? throw Invalid();
+        if (applied.Roster is null || applied.Completion?.Id != update.Completion || applied.Source.PlanId != update.Plan ||
+            applied.Source.Fingerprint != update.Fingerprint) throw Invalid();
+        var boundary = new WithdrawalBoundary(db.Database.CurrentTransaction.TransactionId, verified.PlanId, verified.Fingerprint, applied.Roster);
+        _ = boundary.Require(db, verified);
+        var probes = new List<RemovalProbe>();
+        var subjects = release.Removed.Select(item => new ProviderInput.Workload(
+            ManifestLocalId.Create(item.Component), ManifestLocalId.Create(item.Workload))).ToArray();
+        await ReadRemovalFactsAsync(db, applied, subjects, handlers, typedCodecs, token, probes);
+        var byIdentity = probes.ToDictionary(item => item.Context.ManagedIdentity);
+        foreach (var member in release.Removed)
+        {
+            if (!byIdentity.TryGetValue(member.ManagedIdentity, out var probe) || !probe.Facts.SequenceEqual(member.Facts) ||
+                member.Maintenance != probe.Maintenance) throw Invalid();
+            probe.Adapter.ValidateRemovalObservation(probe.Context.ConfirmedFact!, member.Observation);
+        }
+        var removed = release.Removed.Select(member => member.ManagedIdentity).ToArray();
+        var frozen = update.RetainedBindings.Where(binding => removed.Contains(binding.ManagedIdentity)).ToDictionary(binding => binding.Id);
+        var rows = await db.RuntimeIdentityBindings.Where(row => removed.Contains(row.ManagedWorkloadId)).Take(513).ToArrayAsync(token);
+        if (rows.Length != frozen.Count || rows.Any(row => !frozen.TryGetValue(row.Id, out var saved) ||
+            saved.Token != row.ConcurrencyToken || saved.ManagedIdentity != row.ManagedWorkloadId ||
+            saved.Contract != row.Contract || saved.Format != row.Format || saved.Payload != row.ValidationPayload ||
+            InternalRuntimePublication.BindingState(row).Status != "Prepared")) throw Invalid();
+        var bindings = frozen.Keys.ToArray();
+        var obsolete = update.ObsoletePublications.Where(item => frozen.ContainsKey(item.Binding)).ToArray();
+        var active = await db.RuntimeConfigurationPermissions.AsNoTracking().Where(row => bindings.Contains(row.BindingId) &&
+            row.Status == "Published").Select(row => row.Id).Take(513).ToArrayAsync(token);
+        if (!active.ToHashSet().SetEquals(obsolete.Select(item => item.Permission))) throw Invalid();
+        var withdrawals = new List<RevokeTarget>();
+        await RequireObsoleteProgressAsync(db, source, obsolete, null, token, withdrawals);
+        foreach (var target in withdrawals)
+        {
+            if (target.Retired) throw Invalid();
+            await RetirePermissionAsync(db, source, target, actor, token);
+        }
+        foreach (var row in rows)
+        {
+            var key = UpdateRetirementCompletion.BindingKey(source, row.Id);
+            var request = new RuntimePublicationRequest(key, RuntimePublicationOperation.RevokeBinding,
+                row.Id, null, row.ConcurrencyToken, actor);
+            row.Status = "Revoked";
+            row.RevokedAt = Now();
+            row.RevokedBy = actor;
+            row.ConcurrencyToken = Guid.CreateVersion7();
+            var receipt = new RuntimePublicationReceipt(Guid.CreateVersion7(), request, RuntimePublicationOutcome.Revoked,
+                row.RevokedAt.Value, null, null, InternalRuntimePublication.BindingState(row));
+            UpdateRetirementCompletion.RequireBindingReceipt(source, frozen[row.Id], receipt);
+            db.RuntimePublicationReceipts.Add(new()
+            {
+                Id = receipt.Id,
+                RequestKey = key,
+                BindingId = row.Id,
+                Payload = RuntimePublicationCodec.Encode(receipt)
+            });
+        }
+        await db.SaveChangesAsync(token);
+        return boundary;
+
+        static InvalidDataException Invalid() => new("Current withdrawal access proof required.");
     }
 
     private async Task RetirePermissionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,

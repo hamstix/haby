@@ -37,6 +37,9 @@ internal sealed partial class CliCommandContext(
         var exit = await ExecuteAsync(async (client, ct) =>
         {
             var reply = await client.SubmitGenerationAsync(request, ct); received = true;
+            if (reply.Progress is { HasRemovedWorkloads: true } progress &&
+                (progress.DeploymentId != request.DeploymentId || progress.Generation != request.Generation))
+                throw new InvalidDataException("Submission generation mismatch.");
             return jsonOutput() ? jsonPresenter.PrintSubmission(reply) : presenter.PrintSubmission(reply);
         }, token);
         if (!received && exit == CliApplication.TransportError)

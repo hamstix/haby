@@ -70,9 +70,20 @@ internal static class NamedServiceExclusivity
         IReadOnlyList<SelectionService>? services = null, IDictionary<string, string>? effective = null) =>
         RequireAsync(client, scope, name, null, selectors, token, admission, services ?? [], effective);
 
+    internal static Task RequireRetiredAsync(k8s.Kubernetes client, string scope, string name, string deploymentUid,
+        string? account, IReadOnlyDictionary<string, string> selector, IDictionary<string, string> labels,
+        CancellationToken token, IReadinessReadAdmission? admission = null)
+    {
+        if (string.IsNullOrWhiteSpace(deploymentUid) || account is not null && account != name + "-runtime" ||
+            !labels.TryGetValue(DeploymentIntents.ManagedKey, out var managed) || string.IsNullOrWhiteSpace(managed)) Refuse();
+        return RequireAsync(client, scope, name, null, [selector], token, admission, [], labels,
+            removedUid: deploymentUid, removedAccount: account);
+    }
+
     private static async Task RequireAsync(k8s.Kubernetes client, string scope, string name, V1Deployment? deployment,
         IReadOnlyList<IReadOnlyDictionary<string, string>> selectors, CancellationToken token, IReadinessReadAdmission? admission,
-        IReadOnlyList<SelectionService> services, IDictionary<string, string>? effective, KubernetesAdoptionProof? replacement = null)
+        IReadOnlyList<SelectionService> services, IDictionary<string, string>? effective, KubernetesAdoptionProof? replacement = null,
+        string? removedUid = null, string? removedAccount = null)
     {
         if (selectors.Count == 0 && effective is null) return;
         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(scope) || selectors.Any(selector => selector.Count == 0)) Refuse();
@@ -121,7 +132,21 @@ internal static class NamedServiceExclusivity
             cron.Items.Any(item => Selected(item.Spec?.JobTemplate?.Spec?.Template?.Metadata?.Labels) ||
                 item.Spec?.JobTemplate?.Spec?.Selector is { } selector && Claims(selector, labels)) ||
             replication.Items.Any(item => Overlaps(item.Spec?.Template, new V1LabelSelector { MatchLabels = item.Spec?.Selector }))) Refuse();
-        var retiredUid = retired?.Objects.Single(item => item.Role == "deployment").Uid;
+        // A disjoint selector does not prove that a Pod or a scaled-down
+        // controller is independent of the runtime account being retired.
+        if (removedAccount is not null &&
+            (pods.Items.Any(x => UsesAccount(x.Spec)) ||
+             deployments.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)) ||
+             sets.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)) ||
+             stateful.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)) ||
+             daemons.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)) ||
+             jobs.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)) ||
+             cron.Items.Any(x => UsesAccount(x.Spec?.JobTemplate?.Spec?.Template?.Spec)) ||
+             replication.Items.Any(x => UsesAccount(x.Spec?.Template?.Spec)))) Refuse();
+        bool UsesAccount(V1PodSpec? spec) => spec is null || spec.ServiceAccountName == removedAccount ||
+            spec.ServiceAccount is { } alias && (alias == removedAccount || spec.ServiceAccountName is { } name && name != alias);
+
+        var retiredUid = removedUid ?? retired?.Objects.Single(item => item.Role == "deployment").Uid;
         if (retired is not null && string.IsNullOrEmpty(retiredUid)) Refuse();
         var owned = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var set in sets.Items)
@@ -147,7 +172,10 @@ internal static class NamedServiceExclusivity
             var current = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.AppsV1.ReadNamespacedDeploymentAsync(name, scope, cancellationToken: ct), admission, token);
             if (deployment is null || current.Metadata.Uid != uid || current.Metadata.ResourceVersion != deployment.Metadata.ResourceVersion) Refuse();
         }
-        catch (k8s.Autorest.HttpOperationException error) when (deployment is null && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        catch (k8s.Autorest.HttpOperationException error) when (deployment is null && error.Response?.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            if (removedUid is not null && !RemovalVacancy.Missing(error, new(scope, "Deployment", name, removedUid))) Refuse();
+        }
 
         bool Overlaps(V1PodTemplateSpec? template, V1LabelSelector? selector) =>
             Selected(template?.Metadata?.Labels) || Claims(selector, labels);
@@ -155,14 +183,18 @@ internal static class NamedServiceExclusivity
         bool Selected(IDictionary<string, string>? candidate)
         {
             if (candidate is null) Refuse();
-            return selectors.Any(selector => Matches(candidate!, selector)) ||
+            // A surviving managed label can block retirement even if an old
+            // recipient's application labels changed. It never grants ownership.
+            return removedUid is not null && candidate!.TryGetValue(DeploymentIntents.ManagedKey, out var managed) &&
+                managed == labels[DeploymentIntents.ManagedKey] ||
+                selectors.Any(selector => Matches(candidate!, selector)) ||
                 retired?.Replacement is { } previous && Matches(candidate!, previous.OldSelector);
         }
         void Complete<T>(V1ListMeta metadata, IList<T> items) where T : IMetadata<V1ObjectMeta>
         {
             if (metadata is null || string.IsNullOrEmpty(metadata.ResourceVersion) || !string.IsNullOrEmpty(metadata.ContinueProperty) ||
                 metadata.RemainingItemCount is not (null or 0) || items is null || items.Count > MaximumObjects ||
-                items.Any(item => item.Metadata is not { } m || m.NamespaceProperty != scope || string.IsNullOrEmpty(m.Uid) || string.IsNullOrEmpty(m.Name)) ||
+                items.Any(item => item is null || item.Metadata is not { } m || m.NamespaceProperty != scope || string.IsNullOrEmpty(m.Uid) || string.IsNullOrEmpty(m.Name)) ||
                 items.Select(item => item.Metadata.Name).Distinct(StringComparer.Ordinal).Count() != items.Count ||
                 items.Select(item => item.Metadata.Uid).Distinct(StringComparer.Ordinal).Count() != items.Count) Refuse();
         }

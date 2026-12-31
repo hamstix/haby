@@ -8,6 +8,117 @@ namespace Haby.Cli.Tests;
 public sealed class CliWorkloadPresentationTests
 {
     [Fact]
+    public void Release_review_keeps_update_details_and_explicit_targets_even_when_the_last_workload_is_deleted()
+    {
+        var provider = Guid.NewGuid().ToString();
+        WorkloadReviewItem Item(string component, WorkloadReleaseAction action)
+        {
+            var name = $"orders-{component}";
+            var target = new WorkloadReleaseTarget
+            {
+                Role = "deployment",
+                Action = action,
+                Scope = "orders",
+                Kind = "Deployment",
+                Name = name
+            };
+            if (action != WorkloadReleaseAction.Create) target.Identity = component + "-uid";
+            return new()
+            {
+                ComponentId = component,
+                WorkloadId = "main",
+                Contract = "sample.workload/v1",
+                TargetName = name,
+                ImageReference = "registry.example/app:v1",
+                Release = new() { Action = action, ProviderId = provider, Targets = { target } }
+            };
+        }
+        var api = Item("api", WorkloadReleaseAction.Update);
+        api.DeploymentEffect = WorkloadDeploymentEffect.TemplateRollout;
+        var consumer = Item("consumer", WorkloadReleaseAction.Create);
+        consumer.Documents.Add("settings");
+        consumer.DeliveryEffect = WorkloadDeliveryEffect.Prepare;
+        consumer.Release.Targets.Add(new WorkloadReleaseTarget
+        {
+            Role = "service-account",
+            Action = WorkloadReleaseAction.Create,
+            Scope = "orders",
+            Kind = "ServiceAccount",
+            Name = "orders-consumer-runtime"
+        });
+        consumer.Release.Targets.Add(new WorkloadReleaseTarget
+        {
+            Role = "service",
+            Action = WorkloadReleaseAction.Adopt,
+            Scope = "orders",
+            Kind = "Service",
+            Name = "orders-api",
+            Identity = "service-uid"
+        });
+        var worker = Item("worker", WorkloadReleaseAction.Delete);
+        var review = new WorkloadReview { Status = "available", Items = { api, consumer, worker } };
+        var reply = new CommitReply
+        {
+            Status = CommitStatus.Found,
+            DesiredGeneration = new()
+            {
+                DeploymentId = "deployment",
+                Generation = 2,
+                DesiredPresence = "Present",
+                Reference = new RevisionReference(),
+                WorkloadDescription = review
+            }
+        };
+        using var text = new StringWriter(); using var json = new StringWriter();
+        new CliTextPresenter(text).PrintCommit("deployment generation get", reply);
+        new CliJsonPresenter(json).PrintCommit("deployment generation get", reply);
+        Assert.Contains("Delete worker/main", text.ToString());
+        Assert.Contains("orders/Deployment/orders-worker", text.ToString());
+        Assert.Contains("Adopt orders/Service/orders-api", text.ToString());
+        using var document = JsonDocument.Parse(json.ToString());
+        var items = document.RootElement.GetProperty("data"u8).GetProperty("desiredGeneration"u8)
+            .GetProperty("workloadDescription"u8).GetProperty("items"u8);
+        Assert.Equal("templateRollout", items[0].GetProperty("deploymentEffect"u8).GetString());
+        Assert.Equal("prepare", items[1].GetProperty("deliveryEffect"u8).GetString());
+        Assert.Equal("delete", items[2].GetProperty("release"u8).GetProperty("action"u8).GetString());
+        Assert.Equal("worker-uid", items[2].GetProperty("release"u8).GetProperty("targets"u8)[0].GetProperty("identity"u8).GetString());
+
+        review.Items.Clear();
+        review.Items.Add(worker);
+        Assert.Single(PlanningPresentation.WorkloadReview(review)!.Items);
+        foreach (Action<WorkloadReviewItem> corrupt in new Action<WorkloadReviewItem>[]
+        {
+            x => x.Release.Action = (WorkloadReleaseAction)999, x => x.Release.Targets.Clear(),
+            x => x.Release.Targets[0].ClearIdentity(), x => x.Release.Targets[0].Action = WorkloadReleaseAction.Create,
+            x => x.Release.Targets[0].Name = "foreign", x => x.Release.Targets.Add(x.Release.Targets[0].Clone()),
+            x => x.Release.Targets[0].Kind = "Service", x => x.ImageReference += "\nunsafe", x => x.Release.Targets.Add(
+                new WorkloadReleaseTarget { Role = "unknown", Action = WorkloadReleaseAction.Delete, Scope = "orders", Kind = "Service",
+                    Name = "unknown", Identity = "unknown" }),
+            x => x.DeploymentEffect = WorkloadDeploymentEffect.NoChange
+        })
+        {
+            var altered = worker.Clone();
+            corrupt(altered);
+            Assert.Throws<InvalidDataException>(() => PlanningPresentation.WorkloadReview(new() { Status = "available", Items = { altered } }));
+        }
+        var alias = worker.Clone();
+        alias.Release.ProviderId = Guid.NewGuid().ToString("D");
+        alias.Release.Targets[0].Name = alias.TargetName = consumer.TargetName;
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.WorkloadReview(
+            new() { Status = "available", Items = { consumer, alias } }));
+        alias.Release.Targets[0].Scope = "other";
+        _ = PlanningPresentation.WorkloadReview(new() { Status = "available", Items = { consumer, alias } });
+        alias.Release.Targets[0].Identity = api.Release.Targets[0].Identity;
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.WorkloadReview(
+            new() { Status = "available", Items = { api, alias } }));
+        consumer.Documents.Add("bad\ndocument");
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.WorkloadReview(new() { Status = "available", Items = { consumer } }));
+        api.Release = null;
+        review.Items.Add(api);
+        Assert.Throws<InvalidDataException>(() => PlanningPresentation.WorkloadReview(review));
+    }
+
+    [Fact]
     public void Desired_Workload_snapshot_is_not_submitted_or_ready_and_uses_generated_JSON()
     {
         var review = new WorkloadReview { Status = "available" };

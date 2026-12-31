@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Haby.Application;
 using Haby.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -61,7 +59,7 @@ internal sealed class InternalRuntimeIdentityPreparation(IDbContextFactory<Manif
                 if (retained.Result.Outcome != InternalActionOutcome.Confirmed) break;
                 continue;
             }
-            var request = "runtime-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(subject.Component.Value + "/" + subject.Id.Value)));
+            var request = InternalDurableActions.RuntimeRequest(subject);
             string action;
             await using (var db = await contexts.CreateDbContextAsync(token))
             {

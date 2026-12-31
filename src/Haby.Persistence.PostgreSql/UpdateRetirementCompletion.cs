@@ -13,7 +13,12 @@ internal sealed record RetirementCatalog(ManagedObjectStateRow[] Objects, Runtim
 internal sealed record ObjectTransitionSnapshot(int Version, Guid Deployment, long Generation, string InputFingerprint,
     ManagedObjectStateRow[] Objects);
 internal sealed record WorkloadRetirementInputs(string Fingerprint, long? PriorApplied, int MemberCount,
-    WorkloadUpdatePublication[] ObsoletePublications, WorkloadReferenceRetirement[] ReferenceRetirements, int RetainedWorkloads = 0);
+    WorkloadUpdatePublication[] ObsoletePublications, WorkloadReferenceRetirement[] ReferenceRetirements, string[] Recipients, int RetainedWorkloads,
+    WorkloadUpdateBinding[] WithdrawnBindings)
+{
+    internal WorkloadUpdatePublication[] IncrementalPublications =>
+        ObsoletePublications.Where(item => !WithdrawnBindings.Any(binding => binding.Id == item.Binding)).ToArray();
+}
 
 /// <summary>Immutable update completion evidence. No current-rights inference from historical proof.</summary>
 internal static partial class UpdateRetirementCompletion
@@ -21,29 +26,130 @@ internal static partial class UpdateRetirementCompletion
     internal static WorkloadRetirementInputs Inputs(DeploymentGenerationRow source)
     {
         var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
-        if (graph.WorkloadUpdate is { } update)
-        {
-            var workload = update.Document;
-            var retained = workload.Members.Count(x => x.RetainsDeployment);
-            return new(update.Fingerprint, workload.Applied?.Generation, workload.Members.Length + (workload.SupersededIncomplete?.InitialMembers.Length ?? 0) - retained, workload.ObsoletePublications,
-                workload.ReferenceRetirements ?? [], retained);
-        }
+        if (graph.WorkloadUpdate is { } update) return Inputs(update.Document, update.Fingerprint);
         throw new InvalidDataException("Frozen Workload transition inventory required.");
     }
+
+    internal static WorkloadRetirementInputs Inputs(WorkloadUpdateDocument workload, string fingerprint)
+    {
+        var retained = workload.Members.Count(x => x.RetainsDeployment);
+        var removed = (workload.Release?.Removed ?? []).Select(item => item.ManagedIdentity).ToHashSet();
+        return new(fingerprint, workload.Applied?.Generation,
+            InitialRetirementCompletion.CompletionMembers(workload).Count(),
+            workload.ObsoletePublications, workload.ReferenceRetirements ?? [], RecipientSubjects(workload), retained,
+            workload.RetainedBindings.Where(binding => removed.Contains(binding.ManagedIdentity)).OrderBy(binding => binding.Id).ToArray());
+    }
+
+    // Only the new cohort can be ready. Removed members have a separate,
+    // ordered absence obligation after those current recipients.
+    internal static string[] RecipientSubjects(WorkloadUpdateDocument workload)
+    {
+        var targets = InitialRetirementCompletion.CompletionMembers(workload)
+            .Select(member => $"Workload/{member.Component}/{member.Workload}").Order(StringComparer.Ordinal);
+        var removed = (workload.Release?.Removed ?? []).Select(member => $"Workload/{member.Component}/{member.Workload}")
+            .Order(StringComparer.Ordinal);
+        var subjects = targets.Concat(removed).ToArray();
+        if (subjects.Distinct(StringComparer.Ordinal).Count() != subjects.Length)
+            throw new InvalidDataException("Duplicate withdrawal recipient.");
+        return subjects;
+    }
+
+    // Expected evidence only. A matching journal is not itself proof of vacancy.
+    // Wait must separately observe each final deletion before recording this value.
+    internal static RetirementRecipient[] VacancyEvidence(WorkloadRelease release, RolloutOrigin[]? confirmed)
+    {
+        var steps = release.Deletions().ToArray();
+        if (confirmed is null || steps.Length == 0 || steps.Length != confirmed.Length) throw Invalid();
+        var attempts = new HashSet<Guid>();
+        var subjects = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        for (var index = 0; index < steps.Length; index++)
+        {
+            var step = steps[index];
+            var subject = $"Workload/{step.Owner.Component}/{step.Owner.Workload}";
+            var origin = confirmed[index];
+            if (origin is null || origin.Subject != subject || origin.Managed != step.Owner.ManagedIdentity ||
+                origin.Operation != step.Operation || origin.DispatchAttempt == Guid.Empty || !attempts.Add(origin.DispatchAttempt) ||
+                origin.Confirmation == Guid.Empty || string.IsNullOrWhiteSpace(origin.ReceiptContract) ||
+                !InitialRetirementInventory.Hash(origin.ReceiptHash)) throw Invalid();
+            if (!subjects.TryGetValue(subject, out var group)) subjects.Add(subject, group = []);
+            group.Add(RolloutJson.Encode(origin));
+        }
+        if (subjects.Count != release.Removed.Length) throw Invalid();
+        return subjects.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair =>
+            new RetirementRecipient(pair.Key, new(true, "withdrawal-confirmed",
+                new("haby.withdrawal-origins/v1", "[" + string.Join(",", pair.Value) + "]")))).ToArray();
+
+        static InvalidDataException Invalid() => new("Incomplete withdrawal origins.");
+    }
+
+    internal static void RequireRecipientOrder(WorkloadRetirementInputs inventory,
+        IReadOnlyList<RetirementRecipient>? recipients, RetirementRecipient[] removed)
+    {
+        if (recipients is null || recipients.Count != inventory.Recipients.Length ||
+            recipients.Any(item => item is not { Observation: { Absent: true, Evidence: not null } }) ||
+            !recipients.Select(item => item.Subject).SequenceEqual(inventory.Recipients) ||
+            !recipients.Skip(inventory.MemberCount).SequenceEqual(removed))
+            throw new InvalidDataException("Withdrawal recipient proof differs from submission.");
+    }
+
+    internal static async Task<RolloutOrigin[]> WithdrawalOriginsAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, Guid checkpoint, CancellationToken token)
+    {
+        var saved = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.DeploymentId == source.DeploymentId && row.Generation == source.Generation && row.Id == checkpoint &&
+            row.Stage == "WorkloadsSubmitted" && row.FormatVersion == 1 && row.InputFingerprint == source.Fingerprint, token);
+        if (saved is null || saved.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(saved.EvidenceJson)) throw Invalid();
+        var submission = JsonSerializer.Deserialize(saved.EvidenceJson, RolloutMetadata.Default.SubmittedProof);
+        if (submission is not { Format: 1, Stage: "WorkloadsSubmitted", Deletions: not null } ||
+            submission.Deployment != source.DeploymentId || submission.Generation != source.Generation ||
+            submission.InputFingerprint != source.Fingerprint || RolloutJson.Encode(submission) != saved.EvidenceJson) throw Invalid();
+        return submission.Deletions;
+        static InvalidDataException Invalid() => new("Current withdrawal submission unavailable.");
+    }
+
+    internal static async Task<RetirementRecipient[]> ExpectedVacanciesAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, WorkloadRetirementInputs inventory, Guid checkpoint, CancellationToken token)
+    {
+        if (inventory.Recipients.Length == inventory.MemberCount) return [];
+        var release = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Release
+            ?? throw new InvalidDataException("Withdrawal inventory required.");
+        return VacancyEvidence(release, await WithdrawalOriginsAsync(db, source, checkpoint, token));
+    }
+
+    private static bool ExactRecipients(DeploymentGenerationRow source, WorkloadRetirementInputs inventory, RetirementRecipient[]? recipients) =>
+        recipients is not null && recipients.Length == inventory.Recipients.Length &&
+        recipients.All(x => x is { Observation: { Absent: true, Evidence: not null } }) &&
+        recipients.Select(x => x.Subject).SequenceEqual(inventory.Recipients) &&
+        inventory.Recipients.Take(inventory.MemberCount).SequenceEqual(InitialRetirementCompletion.CompletionTargets(source).Select(x => x.Subject));
+
     internal static WorkloadUpdateMember[] InactiveRetainedWorkloads(DeploymentGenerationRow source) =>
         DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Members
             .Where(member => member.RetainsDeployment && member.Maintenance is { StopReference: null, EffectiveReplicas: 0 }).ToArray() ?? [];
     internal static string AppliedReason(DeploymentGenerationRow source) => InactiveRetainedWorkloads(source).Length == 0 ? "applied" : "applied-with-inactive-workload";
     internal const string Started = "RetirementStarted";
     private const string ObjectTransitions = "ObjectTransitions";
+    internal static void RequireBindingReceipt(DeploymentGenerationRow source, WorkloadUpdateBinding binding, RuntimePublicationReceipt receipt)
+    {
+        if (receipt.Request is not { Operation: RuntimePublicationOperation.RevokeBinding, Revision: null, Origin: null } request ||
+            request.Binding != binding.Id || request.Key != BindingKey(source, binding.Id) || request.ExpectedToken != binding.Token ||
+            receipt.Outcome != RuntimePublicationOutcome.Revoked || receipt.Before is not null || receipt.After is not null ||
+            receipt.Binding is not { Status: "Revoked" } state || state.Id != binding.Id || state.Token == binding.Token ||
+            state.Token == Guid.Empty || state.RevokedAt != receipt.At || state.RevokedBy != request.Actor)
+            throw new InvalidDataException("Exact binding withdrawal proof mismatch.");
+    }
+
+    internal static string BindingKey(DeploymentGenerationRow source, Guid binding) =>
+        "withdraw-" + source.DeploymentId.ToString("N") + "-" + source.Generation + "-" + binding.ToString("N");
+
     internal static string Key(DeploymentGenerationRow source, Guid permission) =>
         "retire-" + source.DeploymentId.ToString("N") + "-" + source.Generation + "-" + permission.ToString("N");
 
     internal static async Task<InitialCompletionProof> RequireProofAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
     {
-        var inventory = Inputs(source);
-        var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
-            x.Generation == source.Generation && x.Stage == InitialRetirementCompletion.Stage, token);
+        var transition = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate ??
+            throw new InvalidDataException("Frozen Workload transition inventory required.");
+        var inventory = Inputs(transition.Document, transition.Fingerprint);
+        var (row, extraMembers) = await InitialRetirementCompletion.ReadAnchorAsync(db, source, token);
         if (row.FormatVersion != 2 || row.InputFingerprint != source.Fingerprint || row.EvidenceJson.Length > 2097152 ||
             row.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson)) throw new InvalidDataException("Update completion corrupt.");
         var proof = JsonSerializer.Deserialize(row.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)
@@ -52,8 +158,7 @@ internal static partial class UpdateRetirementCompletion
             proof.Plan != source.PlanId || proof.InputFingerprint != source.Fingerprint ||
             proof.InventoryHash != inventory.Fingerprint || proof.PriorApplied != inventory.PriorApplied ||
             proof.At != row.ConfirmedAt || proof.FreshReady.Submitted != proof.Submitted ||
-            proof.Recipients is null || !proof.Recipients.Select(x => x.Subject).SequenceEqual(InitialRetirementCompletion.CompletionTargets(source).Select(x => x.Subject)) ||
-            proof.Recipients.Any(x => !x.Observation.Absent || x.Observation.Evidence is null))
+            !ExactRecipients(source, inventory, proof.Recipients))
             throw new InvalidDataException("Update completion origin mismatch.");
         if (inventory.ReferenceRetirements.Length > 0)
         {
@@ -73,14 +178,16 @@ internal static partial class UpdateRetirementCompletion
             }
         }
         await InitialRetirementCompletion.RequireCheckpointsAsync(db, source, proof, token);
+        RequireRecipientOrder(inventory, proof.Recipients,
+            await ExpectedVacanciesAsync(db, source, inventory, proof.Submitted, token));
         var samples = await InitialRetirementCompletion.RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
         if (InitialRetirementCompletion.SamplesHash(samples) != proof.FreshSamplesHash ||
-            await InitialRetirementCompletion.CatalogHashAsync(db, source, proof.Publications, token) != proof.CatalogHash)
+            await InitialRetirementCompletion.CatalogHashAsync(db, source, proof.Publications, token, extraMembers) != proof.CatalogHash)
             throw new InvalidDataException("Update completion prerequisites changed.");
         var request = await db.ObservationRecords.AsNoTracking().SingleAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Kind == "Request" && x.Request == proof.Request, token);
         var input = JsonSerializer.Deserialize(request.InputJson, RolloutMetadata.Default.RolloutRequest);
-        var result = request.Payload is null ? null : RolloutJson.Decode(request.Payload, inventory.RetainedWorkloads, inventory.MemberCount);
+        var result = request.Payload is null ? null : RolloutJson.Decode(request.Payload, inventory.RetainedWorkloads, inventory.MemberCount, transition.Document);
         if (input?.Action != "Observe" || input.Actor != proof.Actor || request.FinishedAt is null || result is not { Ready: true, Applied: true } ||
             result.CompletionReason != AppliedReason(source) || result.Retirement != proof.Id || result.Submitted != proof.Submitted || result.SavedReady != proof.SavedReady || result.AppliedGeneration != source.Generation)
             throw new InvalidDataException("Update completion request mismatch.");
@@ -190,9 +297,10 @@ internal static partial class UpdateRetirementCompletion
             var value = JsonSerializer.Deserialize(start.EvidenceJson, UpdateCompletionMetadata.Default.RetirementStart);
             if (start.FormatVersion != 1 || start.InputFingerprint != source.Fingerprint || start.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(start.EvidenceJson) ||
                 value is not { Version: 1 } || value.Deployment != source.DeploymentId || value.Generation != source.Generation || value.Inventory != inventory.Fingerprint ||
-                value.Recipients.Length != inventory.MemberCount || value.Recipients.Any(x => !x.Observation.Absent || x.Observation.Evidence is null) ||
-                !value.Recipients.Select(x => x.Subject).SequenceEqual(InitialRetirementCompletion.CompletionTargets(source).Select(x => x.Subject)))
+                !ExactRecipients(source, inventory, value.Recipients))
                 throw new InvalidDataException("Retirement-start origin mismatch.");
+            RequireRecipientOrder(inventory, value.Recipients,
+                await ExpectedVacanciesAsync(db, source, inventory, value.Ready.Submitted, token));
             await InitialRetirementCompletion.RequireFreshSamplesAsync(db, source, value.Ready, value.Request, token);
         }
         var receipts = new List<RuntimePublicationReceipt>();
@@ -208,6 +316,19 @@ internal static partial class UpdateRetirementCompletion
                 obsolete.ReceiptHash != ResourcesReadyCheckpointCodec.Hash(RuntimePublicationCodec.Encode(original)))
                 throw new InvalidDataException("Exact obsolete revocation proof mismatch.");
             receipts.Add(receipt);
+        }
+        if (inventory.WithdrawnBindings.Length > 0)
+        {
+            var keys = inventory.WithdrawnBindings.Select(binding => BindingKey(source, binding.Id)).ToArray();
+            var bindings = await db.RuntimePublicationReceipts.AsNoTracking().Where(row => keys.Contains(row.RequestKey))
+                .ToDictionaryAsync(row => row.BindingId, token);
+            foreach (var binding in inventory.WithdrawnBindings)
+            {
+                if (!bindings.TryGetValue(binding.Id, out var saved)) throw new InvalidDataException("Binding withdrawal receipt missing.");
+                var receipt = InternalRuntimePublication.ReadReceipt(saved);
+                RequireBindingReceipt(source, binding, receipt);
+                receipts.Add(receipt);
+            }
         }
         return (receipts.ToArray(), start?.EvidenceFingerprint);
     }

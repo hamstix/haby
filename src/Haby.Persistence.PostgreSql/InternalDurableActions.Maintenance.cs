@@ -10,6 +10,13 @@ internal sealed partial class InternalDurableActions
 {
     private sealed record MaintenanceOrigin(Loaded Loaded, string Receipt, IInternalWorkloadMaintenance Adapter, DeploymentGenerationRow Applied);
 
+    internal static string MaintenanceFingerprint(Guid[] members)
+    {
+        if (members.Length is 0 or > 128 || members.Contains(Guid.Empty) || members.Distinct().Count() != members.Length)
+            throw new InvalidDataException("Exact maintenance membership required.");
+        return ResourcesReadyCheckpointCodec.Hash(string.Join(",", members.Select(id => id.ToString("N")).Order(StringComparer.Ordinal)));
+    }
+
     internal async ValueTask<WorkloadMaintenanceReply> MaintainWorkloadsAsync(WorkloadMaintenanceSelection selection, string actor, CancellationToken token)
     {
         await using var catalog = await contexts.CreateDbContextAsync(token);
@@ -24,7 +31,10 @@ internal sealed partial class InternalDurableActions
             var request = await ReserveMaintenanceAsync(deployment, selection, actor, token);
             if (request is null) return new(selection.Request, "refused", deployment);
             await using var db = await contexts.CreateDbContextAsync(token);
-            var members = await db.WorkloadMaintenanceMembers.AsNoTracking().Where(row => row.RequestId == request.Id).OrderBy(row => row.ManagedWorkloadId).ToArrayAsync(token);
+            var members = await db.WorkloadMaintenanceMembers.AsNoTracking().Where(row => row.RequestId == request.Id).OrderBy(row => row.ManagedWorkloadId).Take(129).ToArrayAsync(token);
+            if (members.Length is 0 or > 128 || members.Any(row => row.DeploymentId != deployment) ||
+                MaintenanceFingerprint(members.Select(row => row.ManagedWorkloadId).ToArray()) != request.MemberFingerprint)
+                return new(selection.Request, "refused", deployment);
             foreach (var member in members.Where(row => row.State is not ("Completed" or "Refused")))
                 await AdvanceMaintenanceAsync(request, member.ManagedWorkloadId, token);
             var results = await (from member in db.WorkloadMaintenanceMembers.AsNoTracking().Where(row => row.RequestId == request.Id)
@@ -32,6 +42,7 @@ internal sealed partial class InternalDurableActions
                                  orderby workload.Component, workload.Workload
                                  select new WorkloadMaintenanceMemberResult(workload.Component, workload.Workload, member.State, member.Code,
                                      member.StopReference, member.SavedReplicas, member.Uid)).ToArrayAsync(token);
+            if (results.Length != members.Length) return new(selection.Request, "refused", deployment);
             var status = results.All(member => member.State == "Completed") ? "completed" : results.All(member => member.State == "Refused") ? "refused" :
                 results.Any(member => member.State is not ("Completed" or "Refused")) ? "pending" : "partial";
             return new(selection.Request, status, deployment, request.Generation, results);
@@ -64,6 +75,7 @@ internal sealed partial class InternalDurableActions
             DeploymentId = deployment,
             Generation = owner.DesiredGeneration,
             Kind = selection.Kind.ToString(),
+            MemberFingerprint = MaintenanceFingerprint(selected.Select(row => row.Id).ToArray()),
             Component = selection.Component?.Value,
             Workload = selection.Workload?.Value,
             ExpectedStopReference = selection.ExpectedStopReference,
@@ -209,13 +221,21 @@ internal sealed partial class InternalDurableActions
     }
 
     internal static async Task RequireMaintenanceBaselinesAsync(ManifestCatalogDbContext db, Guid deployment, long applied,
-        WorkloadUpdateMember[] members, CancellationToken token, Dictionary<Guid, int>? starts = null)
+        WorkloadUpdateMember[] members, CancellationToken token, Dictionary<Guid, int>? starts = null, WorkloadRelease? release = null)
     {
         Dictionary<Guid, WorkloadMaintenanceBaseline> current;
         try { current = await CaptureMaintenanceBaselinesAsync(db, deployment, applied, token, starts: starts); }
         catch (WorkloadUpdateRefusedException) { throw new InvalidDataException("Workload maintenance authority unavailable."); }
-        if (current.Count != members.Count(member => member.Maintenance is not null) ||
-            members.Any(member => member.Maintenance != current.GetValueOrDefault(member.ManagedIdentity)))
+        RequireMaintenanceRoster(members, release, current);
+    }
+
+    internal static void RequireMaintenanceRoster(WorkloadUpdateMember[] members, WorkloadRelease? release,
+        Dictionary<Guid, WorkloadMaintenanceBaseline> current)
+    {
+        var removed = release?.Removed ?? [];
+        if (current.Count != members.Count(member => member.Maintenance is not null) + removed.Count(item => item.Maintenance is not null) ||
+            members.Any(member => member.Maintenance != current.GetValueOrDefault(member.ManagedIdentity)) ||
+            removed.Any(item => item.Maintenance != current.GetValueOrDefault(item.ManagedIdentity)))
             throw new InvalidDataException("Workload maintenance authority changed.");
     }
 
@@ -280,7 +300,7 @@ internal sealed partial class InternalDurableActions
                 context = await AdoptionContextAsync(db, verified, applied.Graph, context, handler, token, historical: true, adoptionCheckpoint: applied.Proof.Id);
             else
             {
-                context = context with { ConfirmedFact = fact, RetainedAdoption = acquisition?.RequireMember(subject).Member };
+                context = context with { ConfirmedFact = fact, RetainedAdoption = acquisition?.MemberFor(subject) };
                 if (handler is IInternalWorkloadUpdatePlanner planner && planner.UsesCompanionTransitions(context))
                     context = context with { ConfirmedFact = fact with { CurrentCompanions = await PostgreSqlDurableDeploymentPlanner.ReadConfirmedNamedCompanionsAsync(db, applied, context, update, token) } };
                 else if (context.RetainedAdoption is not null)

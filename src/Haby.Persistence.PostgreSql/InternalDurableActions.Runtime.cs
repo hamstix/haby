@@ -30,7 +30,14 @@ internal sealed partial class InternalDurableActions
         var identity = await db.OwnedObjects.AsNoTracking().SingleAsync(x => x.ManagedWorkloadId == managed.Id && x.Role == binding.Role, token);
         var update = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
         var member = update?.Members.SingleOrDefault(item => item.ManagedIdentity == managed.Id);
-        if (update is not null && member is null && update.SupersededIncomplete?.InitialMembers.Any(item =>
+        if (update?.Release is not null)
+        {
+            var addition = UsesCurrentIdentityAction(update, subject);
+            if (addition != (member is null) || handler.ManagedTarget(context) is not { } target)
+                throw new InvalidDataException("Release runtime membership differs.");
+            BindManaged(source, subject, target, binding.ProviderId, managed, false, null, update);
+        }
+        else if (update is not null && member is null && update.SupersededIncomplete?.InitialMembers.Any(item =>
                 item.Component == subject.Component.Value && item.Workload == subject.Id.Value && (item.ManagedIdentity is null || item.ManagedIdentity == managed.Id)) != true)
             throw new InvalidDataException("Exact runtime member authority unavailable.");
         if (member is { RetainsDelivery: true } || member is { RetainsDeployment: true } && completedRead && context.ConfirmedFact is not null)

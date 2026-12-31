@@ -78,6 +78,8 @@ internal sealed class InternalRuntimeIdentityAction(ISecretStore secrets,
     public bool EstablishesIdentity => true;
     public bool RequiresInstallationIdentity => true;
     public string AdoptionIdentityRole => "service-account";
+    public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+        KubernetesRemovalReview.Account(origin, intent, receipt);
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(InternalDeploymentAction.Resolve(context));
     public string Prepare(InternalActionContext context)
     {

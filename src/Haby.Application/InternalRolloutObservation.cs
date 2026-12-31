@@ -42,7 +42,11 @@ internal sealed record RolloutResume(string Subject, Guid ExpectedAttempt);
 internal sealed record RolloutOrigin(string Subject, Guid Managed, string Operation, Guid DispatchAttempt,
     Guid? Confirmation, string ReceiptContract, string ReceiptHash);
 internal sealed record SubmittedProof(int Format, string Stage, Guid Deployment, long Generation,
-    string InputFingerprint, RolloutOrigin[] Members);
+    string InputFingerprint, RolloutOrigin[] Members)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RolloutOrigin[]? Deletions { get; init; }
+}
 internal sealed record ReadyMember(RolloutOrigin Origin, Guid Attempt, Guid Observation);
 internal sealed record ReadyProof(int Format, string Stage, Guid Deployment, long Generation,
     string InputFingerprint, Guid Submitted, ReadyMember[] Members);
@@ -52,7 +56,7 @@ internal sealed record RolloutRequest(string Action, string Actor, RolloutOption
 internal static class RolloutJson
 {
     internal static string Encode(RolloutResult value) => JsonSerializer.Serialize(value, RolloutMetadata.Default.RolloutResult);
-    internal static RolloutResult Decode(string json, int retainedWorkloads = 0, int? affectedWorkloads = null)
+    internal static RolloutResult Decode(string json, int retainedWorkloads = 0, int? affectedWorkloads = null, WorkloadUpdateDocument? transition = null)
     {
         if (System.Text.Encoding.UTF8.GetByteCount(json) > 2097152) throw new InvalidDataException("Observation result too large.");
         var result = JsonSerializer.Deserialize(json, RolloutMetadata.Default.RolloutResult)
@@ -65,7 +69,12 @@ internal static class RolloutJson
             !result.Applied && result.CompletionReason is "applied" or "applied-with-inactive-workload" ||
             result.CompletionReason == "applied-with-inactive-workload" && retainedWorkloads == 0 || !Enum.IsDefined(result.Stop) || result.Members is not { Length: <= 512 } ||
             retainedWorkloads < 0 || result.RetainedWorkloads != retainedWorkloads ||
-            result.Members.Length + (long)retainedWorkloads is < 1 or > 512 ||
+            result.Members.Length + (long)retainedWorkloads > 512 ||
+            (result.Members.Length == 0 && retainedWorkloads == 0) != WorkloadUpdateDocument.EmptyAfterWithdrawal(transition) ||
+            WorkloadUpdateDocument.EmptyAfterWithdrawal(transition) && (affectedWorkloads != 0 ||
+                result.Submitted == Guid.Empty || result.SavedReady == Guid.Empty ||
+                result.AppliedGeneration is { } generation && generation != transition!.TargetGeneration &&
+                (result.Applied || generation != transition.BaselineGeneration)) ||
             affectedWorkloads is { } count && result.Members.Length != count ||
             result.Members.Any(x => x is null || x.Subject is not { Length: > 0 and <= 256 } || x.Observation is null ||
                 !Enum.IsDefined(x.Budget) || !Enum.IsDefined(x.Observation.Outcome) ||

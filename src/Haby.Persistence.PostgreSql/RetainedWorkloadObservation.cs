@@ -89,7 +89,7 @@ internal sealed class RetainedWorkloadObservation
                 var physical = new CorrectivePhysicalWorkloadFact(operation, member.ManagedIdentity, intent.Marker, intent.Payload, terminal.Output.Payload);
                 var context = new InternalActionContext(operation, baseline.Inputs, subject, provider, codec.Encode(codec.Decode(revision.PayloadJson)),
                     version, intent.Marker, member.ManagedIdentity, InternalPlacementInput.Decode(provider.Placement!).Declaration,
-                    RetainedAdoption: acquisitions?.RequireMember(subject).Member)
+                    RetainedAdoption: acquisitions?.MemberFor(subject))
                 {
                     ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, baseline.Source, operation, terminal, baseline.Graph.WorkloadUpdate?.Document, token),
                     MaintenanceTarget = member.Maintenance

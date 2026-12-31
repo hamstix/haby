@@ -21,14 +21,24 @@ public sealed partial class DurableDeploymentPlanningTests
         public bool UpdatesObject => true;
         public bool ObservationRecovery => true;
         public bool RequiresRuntimePublication => true;
+        public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+            adapter.DescribeOwnedObject(origin, intent, receipt);
         public InternalManagedTarget ManagedTarget(InternalActionContext context) => adapter.ManagedTarget(context);
         public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => adapter.PreparationDocuments(context);
         public string Prepare(InternalActionContext context) => adapter.Prepare(context);
         public bool Validate(InternalActionContext context, string payload) => !Refuse && adapter.Validate(context, payload);
         public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) => adapter.ValidateReceipt(context, payload, receipt, observation);
-        public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt) => adapter.ObjectConfirmation(context, payload, receipt);
+        internal bool SubstituteProjection;
+        internal Action? OnReady;
+        public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt)
+        {
+            var value = adapter.ObjectConfirmation(context, payload, receipt);
+            return SubstituteProjection && value is not null ? value with { Payload = "{}" } : value;
+        }
         public DurableActionPayload CaptureUpdate(InternalActionContext previous, DurablePlanningInputs target, string version, string intent, string receipt) =>
             adapter.CaptureUpdate(previous, target, version, intent, receipt);
+        public bool SameDeploymentSettings(InternalActionContext previous, DurablePlanningInputs target, string targetVersion) =>
+            adapter.SameDeploymentSettings(previous, target, targetVersion);
         public bool CanRetainDelivery(InternalActionContext previous, DurablePlanningInputs target, string targetVersion,
             string receipt, InternalPreparedRuntime runtime) => adapter.CanRetainDelivery(previous, target, targetVersion, receipt, runtime);
         public CorrectivePhysicalUpdate CapturePhysicalCorrection(InternalActionContext current, DurablePlanningInputs target,

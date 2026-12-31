@@ -13,6 +13,7 @@ public sealed partial class ManifestCatalogDbContext
             e.ToTable("applied_member_facts", table => table.HasCheckConstraint("CK_applied_member_fact_scope",
                 "generation > 0 AND fact_generation > 0 AND fact_generation <= generation AND stage = 'RetirementCompleted' AND output_key = 'receipt' AND length(role) BETWEEN 1 AND 128 AND ((role = 'primary-action' AND object_format = 0 AND NOT retired) OR (role <> 'primary-action' AND object_format > 0))"));
             e.HasKey(x => new { x.DeploymentId, x.Generation, x.ManagedWorkloadId, x.Role });
+            e.HasIndex(x => new { x.DeploymentId, x.ManagedWorkloadId });
             e.Property(x => x.DeploymentId).HasColumnName("deployment_id");
             e.Property(x => x.Generation).HasColumnName("generation");
             e.Property(x => x.ManagedWorkloadId).HasColumnName("managed_workload_id");
@@ -27,8 +28,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.Retired).HasColumnName("retired");
             e.Property(x => x.ObjectFormat).HasColumnName("object_format");
             e.HasOne<GenerationStageCheckpointRow>().WithMany().HasForeignKey(x => new { x.DeploymentId, x.Generation, x.Stage }).OnDelete(DeleteBehavior.Restrict);
-            e.HasOne<ManagedWorkloadRow>().WithMany().HasForeignKey(x => new { x.DeploymentId, Id = x.ManagedWorkloadId })
-                .HasPrincipalKey(x => new { x.DeploymentId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+            // The insert trigger locks the live origin. The immutable journal remains after withdrawal.
             e.HasOne<DurableActionIntentRow>().WithMany().HasForeignKey(x => new { x.DeploymentId, Generation = x.FactGeneration, x.OperationId, ManagedIdentity = x.ManagedWorkloadId })
                 .HasPrincipalKey(x => new { x.DeploymentId, x.Generation, x.OperationId, x.ManagedIdentity }).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<OperationOutputRow>().WithMany().HasForeignKey(x => new { x.DeploymentId, Generation = x.FactGeneration, x.OperationId, Contract = x.OutputContract, Key = x.OutputKey }).OnDelete(DeleteBehavior.Restrict);

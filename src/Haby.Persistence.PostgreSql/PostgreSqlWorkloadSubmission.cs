@@ -1,6 +1,4 @@
 using System.Data;
-using System.Security.Cryptography;
-using System.Text;
 using Haby.Application;
 using Microsoft.Extensions.Logging;
 using Haby.Domain;
@@ -116,6 +114,8 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         private ProviderInput.Workload[] subjects = [];
         private ProviderInput.Workload[] companionSubjects = [];
         private WorkloadAdoptionIntent? adoption;
+        private WorkloadGenerationInspection? dependencies;
+        private bool withdraw;
         private WorkloadSubmitInvocation? submission;
         public async ValueTask<WorkloadSubmissionStep> InspectAsync(CancellationToken token)
         {
@@ -124,8 +124,9 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 owner.DeploymentAction, owner.Identity.ActionContract, deployment, generation, token);
             if (inspection.Reason is not null) return new(inspection.Reason);
             adoption = inspection.Adoption;
-            if (WorkloadAdoptionIntent.HandoffRefusal(adoption, inspection.CompanionHandoff, handoff) is { } refusal)
-                return new(refusal);
+            withdraw = inspection.Release is { Removed.Length: > 0 };
+            if (inspection.HandoffRefusal(handoff) is { } refusal) return new(refusal);
+            if (adoption is not null || inspection.Release is { Added.Length: > 0 }) dependencies = inspection;
             accepted = inspection.Accepted!; subjects = inspection.Subjects; companionSubjects = inspection.CompanionSubjects ?? [];
             return new();
         }
@@ -173,6 +174,13 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 // remaining subjects again before selecting any later recovery.
                 if (operations.Any()) pending = null;
             }
+            if (withdraw)
+            {
+                var failure = await CaptureInvocationAsync(token);
+                if (failure is not null) return new(failure, RequiresInspection: true);
+                var recovery = await owner.Actions.WithdrawAsync(submission!, actor, recoverOnly: true, token);
+                if (recovery.Reason is not null) return recovery;
+            }
             initialProgressPending = true;
             return new();
         }
@@ -217,7 +225,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                             var companions = await CompanionEffectsAsync(token);
                             if (companions.Reason is not null) return companions;
                         }
-                        if (adoption is not null)
+                        if (dependencies is not null)
                         {
                             var takeover = await AdoptionEffectsAsync(AdoptionObjectAction.Adopt, token);
                             if (takeover.Reason is not null) return takeover;
@@ -228,10 +236,10 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                 case WorkloadSubmissionStage.Identity:
                     {
                         using var measurement = timing?.Measure(SubmissionPrefixTimingStage.Identity);
-                        if (adoption is not null)
+                        if (dependencies is not null)
                         {
-                            var dependencies = await AdoptionEffectsAsync(AdoptionObjectAction.Create, token);
-                            if (dependencies.Reason is not null) return dependencies;
+                            var created = await AdoptionEffectsAsync(AdoptionObjectAction.Create, token);
+                            if (created.Reason is not null) return created;
                         }
                         var identities = await owner.Identity.PrepareCoreAsync(submission!, actor, token, timing);
                         var blocked = identities.FirstOrDefault(x => x.Result.Outcome != InternalActionOutcome.Confirmed);
@@ -271,14 +279,19 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
                                 action = await owner.Actions.DeploymentSubmissionActionAsync(db, source, subject, owner.DeploymentAction, token);
                                 var existing = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
                                     x.Generation == source.Generation && x.Component == subject.Component.Value && x.LocalId == subject.Id.Value && x.ActionContract == action, token);
-                                request = existing?.RequestId ?? "submit-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("v1|" + subject.Component.Value + "|" + subject.Id.Value)));
+                                request = existing?.RequestId ?? InternalDurableActions.DeploymentRequest(subject);
                             }
                             timing?.CompleteDeployment();
                             timing?.EnterDeployment(SubmissionDeploymentBoundary.Accept);
                             var result = await owner.Actions.SubmitActionAsync(submission!, subject, action, request, actor, token, deploymentTiming: timing);
                             if (result.Outcome != InternalActionOutcome.Confirmed) return new(result.Code, Subject(subject), true);
                         }
-                        if (subjects.Length == 0)
+                        if (withdraw)
+                        {
+                            var withdrawal = await owner.Actions.WithdrawAsync(submission!, actor, recoverOnly: false, token);
+                            if (withdrawal.Reason is not null) return withdrawal;
+                        }
+                        else if (subjects.Length == 0)
                             await owner.Actions.CaptureRetainedSubmissionAsync(submission!, token);
                         deploymentPrepared = true;
                         return new();
@@ -310,7 +323,7 @@ internal sealed class PostgreSqlWorkloadSubmission(IDbContextFactory<ManifestCat
         {
             foreach (var subject in subjects)
             {
-                var (member, _) = adoption!.RequireMember(subject);
+                if (dependencies!.DependenciesFor(subject) is not { } member) continue;
                 foreach (var item in member.Objects.Where(x => x.Action == phase && WorkloadAdoptionAction.IsDependency(x.Role)))
                 {
 

@@ -8,6 +8,7 @@ public sealed record WorkloadSubmissionMember(string Component, string Workload,
 public sealed record WorkloadSubmissionProgress(string Deployment, long Generation, long DesiredGeneration, long? AppliedGeneration,
     string Submission, Guid? ResourcesReady, Guid? Submitted, IReadOnlyList<WorkloadSubmissionMember> Members, int RetainedWorkloads = 0)
 {
+    public int? RemovedWorkloads { get; init; }
     public int Completed => Members.Count(x => x.Submission == "confirmed");
     public int Total => Members.Count;
 }

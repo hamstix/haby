@@ -20,6 +20,38 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class DurableDeploymentPlanningTests
 {
     [Fact]
+    public async Task Unconfigured_Create_replay_requires_the_original_Deployment_uid()
+    {
+        var network = new NamedNetworkFixture(false);
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(network.HandleAsync);
+        await kubernetes.StartAsync();
+        var scenario = await InternalScenarioAsync(initialOnly: true, suppliedConfiguration: kubernetes.ConfigureAsync,
+            actualKubernetesProbe: kubernetes.CheckFixtureBindingAsync,
+            configureManifest: envelope => envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["nameOverride"] = "installed-api");
+        await using var services = InternalServices(scenario.Connection, scenario.Time);
+        var actions = Actions(services, new InternalDeploymentAction(services.GetRequiredService<ISecretStore>()));
+        var key = await actions.AcceptAsync(scenario.Commit, InitialSubject, InternalDeploymentAction.Create, "plain-create", default);
+        var original = await actions.ExecuteAsync(key, default);
+        Assert.True(original.Outcome == InternalActionOutcome.Confirmed, original.Code);
+        await using var restarted = InternalServices(scenario.Connection, scenario.Time);
+        var restored = Actions(restarted, new InternalDeploymentAction(restarted.GetRequiredService<ISecretStore>()));
+        Assert.Equal(original.Receipt, (await restored.ExecuteAsync(key, default)).Receipt);
+        Assert.Equal("installed-api-uid", network.DeploymentUid);
+        network.SetDeploymentUid("recreated-uid");
+        var refused = await restored.ExecuteAsync(key, default);
+        Assert.Equal(InternalActionOutcome.Refused, refused.Outcome);
+        Assert.Equal("managed-object-conflict", refused.Code);
+        Assert.Equal("recreated-uid", network.DeploymentUid);
+        Assert.Equal(1, network.Writes.Values.Sum());
+        await using var read = await restarted.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+        var owned = await read.OwnedObjects.AsNoTracking().SingleAsync();
+        Assert.Equal("deployment", owned.Role);
+        Assert.Equal(original.Receipt, owned.Payload);
+        Assert.Equal("installed-api-uid", DeploymentIntents.DecodeReceipt(owned.Payload).Uid);
+        Assert.Single(await read.DurableOperationAttempts.AsNoTracking().ToArrayAsync());
+    }
+
+    [Fact]
     public async Task Singleton_action_survives_restart_and_retains_unique_admission()
     {
         var scenario = await InternalScenarioAsync(initialOnly: true);
@@ -144,7 +176,15 @@ public sealed partial class DurableDeploymentPlanningTests
             proof.FreshReady, "another-request", default));
     }
 
-    private async Task CheckNamedNetworkAsync(bool update, bool configured = false, bool revoke = false, bool imageAfterRetirement = false, bool driftBeforeImage = false, LegacyNetwork legacyNetwork = LegacyNetwork.None, bool correctUndispatched = false, bool progressBeforeSupersede = false, bool returnToApplied = false, bool confirmedBeforeSupersede = false)
+    [Fact]
+    public Task Public_release_replays_shared_adopted_service_after_adding_peer() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, addPeer: true);
+
+    [Fact]
+    public Task Public_release_requires_handoff_for_a_newly_adopted_deployment_alongside_create_and_update() =>
+        CheckNamedNetworkAsync(update: true, legacyNetwork: LegacyNetwork.Service, addPeer: true, adoptExisting: true);
+
+    private async Task CheckNamedNetworkAsync(bool update, bool configured = false, bool revoke = false, bool imageAfterRetirement = false, bool driftBeforeImage = false, LegacyNetwork legacyNetwork = LegacyNetwork.None, bool correctUndispatched = false, bool progressBeforeSupersede = false, bool returnToApplied = false, bool confirmedBeforeSupersede = false, bool addPeer = false, bool adoptExisting = false)
     {
         var network = new NamedNetworkFixture(configured) { ExpectedImageUpdates = confirmedBeforeSupersede ? 2 : 1 };
         var legacyService = legacyNetwork != LegacyNetwork.None;
@@ -313,19 +353,113 @@ public sealed partial class DurableDeploymentPlanningTests
             var priorTemplate = JsonNode.Parse(network.DeploymentTemplate!)!;
             await using var catalog = InternalServices(scenario.Connection, scenario.Time);
             manifest!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+            if (addPeer)
+            {
+                var workloads = manifest["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!;
+                var peer = workloads["main"]!.DeepClone();
+                var peerProperties = peer["properties"]!.AsObject();
+                peerProperties.Remove("ports");
+                peerProperties["overrides"] = JsonNode.Parse("""{"ingress":{"enabled":false}}"""u8);
+                peerProperties["nameOverride"] = "installed-peer";
+                workloads["peer"] = peer;
+                network.AddPeer();
+                if (adoptExisting)
+                {
+                    var existing = peer.DeepClone();
+                    existing["properties"]!["nameOverride"] = "installed-takeover";
+                    existing["properties"]!["containerName"] = "app";
+                    workloads["takeover"] = existing;
+                    network.SeedTakeover();
+                }
+            }
             var legacyRevision = await ImportUpdate(catalog, manifest, "legacy-service-image");
-            var plan = await Measure(audit, "Plan", () => resumed.CreatePlanAsync(new()
+            var proposal = new CreatePlanRequest
             {
                 EnvironmentId = environmentKey,
                 Reference = new() { ApplicationRecordId = legacyRevision.ApplicationRecordId.ToString(), RevisionNumber = legacyRevision.RevisionNumber.Value },
                 Precondition = PlanningPrecondition.ExpectedGeneration,
                 ExpectedGeneration = request.Generation
-            }).ResponseAsync, measureOrdinary);
+            };
+            if (adoptExisting)
+            {
+                var refused = await resumed.CreatePlanAsync(proposal);
+                Assert.Null(refused.Plan);
+                proposal.Acquisitions = new() { Workloads = new() { Mode = Haby.Operator.Contracts.WorkloadAcquisitionMode.AdoptOrCreate } };
+            }
+            var plan = await Measure(audit, "Plan", () => resumed.CreatePlanAsync(proposal).ResponseAsync, measureOrdinary);
             Assert.Equal(PlanningStatus.Planned, plan.Status);
             var committed = await Measure(audit, "Commit", () => resumed.CommitPlanAsync(new() { PlanId = plan.Plan.PlanId }).ResponseAsync, measureOrdinary);
             Assert.Equal(CommitStatus.Committed, committed.Status);
             var target = new GenerationRequest { DeploymentId = request.DeploymentId, Generation = committed.Commit.Generation };
             Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await Measure(audit, "Execute", () => resumed.ExecuteGenerationAsync(target).ResponseAsync, measureOrdinary)).Status);
+            if (addPeer)
+            {
+                Assert.Equal(plan.Plan.WorkloadDescription, committed.DesiredGeneration.WorkloadDescription);
+                var items = plan.Plan.WorkloadDescription.Items;
+                Assert.Equal(adoptExisting ? new[] { WorkloadReleaseAction.Update, WorkloadReleaseAction.Create, WorkloadReleaseAction.Create } :
+                    new[] { WorkloadReleaseAction.Update, WorkloadReleaseAction.Create }, items.Select(item => item.Release.Action));
+                if (adoptExisting)
+                {
+                    var adopt = Assert.Single(items.Single(item => item.WorkloadId == "takeover").Release.Targets);
+                    Assert.Equal(WorkloadReleaseAction.Adopt, adopt.Action);
+                    Assert.Equal(("Deployment", "test", "installed-takeover", "takeover-original"), (adopt.Kind, adopt.Scope, adopt.Name, adopt.Identity));
+                    Assert.Equal(WorkloadReleaseAction.Create, Assert.Single(items.Single(item => item.WorkloadId == "peer").Release.Targets).Action);
+                    var before = network.Writes.Values.Sum();
+                    Assert.Equal("adoption-manager-handoff-required", (await resumed.SubmitGenerationAsync(target)).Reason);
+                    Assert.Equal(before, network.Writes.Values.Sum());
+                    await using var stopped = await catalog.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+                    Assert.False(await stopped.ActionIntents.AnyAsync(row => row.Generation == target.Generation));
+                    Assert.False(await stopped.DurableOperationAttempts.AnyAsync(row => row.Generation == target.Generation));
+                    target.AdoptionManagerHandoff = true;
+                }
+                var fresh = await resumed.SubmitGenerationAsync(target);
+                if (adoptExisting) kubernetes.AssertTokenReviewed(0);
+                Assert.True(fresh.Outcome == "submitted", fresh.Outcome + "/" + fresh.Stage + "/" + fresh.Reason +
+                    "/" + string.Join(",", fresh.Progress.Members.Select(member => member.Workload)));
+                network.RetireOldImageRecipients();
+                var observe = new GenerationWaitRequest
+                {
+                    DeploymentId = target.DeploymentId,
+                    Generation = target.Generation,
+                    RequestId = "release-legacy"
+                };
+                var ready = await resumed.WaitGenerationAsync(observe);
+                await using (var confirmed = await catalog.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync())
+                {
+                    var peerId = (await confirmed.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Workload == "peer")).Id;
+                    var owned = await confirmed.OwnedObjects.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == peerId && row.Role == "deployment");
+                    Assert.Equal(target.Generation, owned.Generation);
+                    Assert.Equal(network.PeerUid, DeploymentIntents.DecodeReceipt(owned.Payload).Uid);
+                    if (adoptExisting)
+                    {
+                        var takeover = await confirmed.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Workload == "takeover");
+                        Assert.NotEqual(peerId, takeover.Id);
+                        var acquired = await confirmed.OwnedObjects.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == takeover.Id && row.Role == "deployment");
+                        Assert.Equal(target.Generation, acquired.Generation);
+                        Assert.Equal("takeover-original", DeploymentIntents.DecodeReceipt(acquired.Payload).Uid);
+                        network.AssertTakeover();
+                    }
+                }
+                Assert.True(ready.CurrentReady && ready.CurrentApplied, ready.Outcome + "/" + ready.CompletionReason + "/" +
+                    string.Join(",", ready.Members.Select(item => item.Outcome + "-" + item.Code)));
+                var writes = network.Writes.Values.Sum();
+                Assert.Equal("primary-original", network.LegacyServiceUid);
+                Assert.Equal("installed-peer-uid", network.PeerUid);
+                await using var reloaded = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + scenario.Connection,
+                    "--Haby:Tls:Enabled=false", "--Haby:Port=0"]);
+                await OperatorTestCredentials.StartWithIssuedOperatorAsync(reloaded);
+                using var replayChannel = GrpcChannel.ForAddress(reloaded.Urls.Single());
+                var replayClient = OperatorTestCredentials.Client(replayChannel);
+                var saved = await replayClient.SubmitGenerationAsync(target);
+                Assert.True(saved.Outcome == "submitted", saved.Outcome + "/" + saved.Reason);
+                Assert.Equal(fresh.Progress.SubmittedId, saved.Progress.SubmittedId);
+                var replay = await replayClient.WaitGenerationAsync(observe);
+                Assert.True(replay.Replayed && replay.OriginalRequestApplied && replay.OriginalRequestReady);
+                Assert.Equal(ready.RetirementId, replay.RetirementId);
+                Assert.Equal(writes, network.Writes.Values.Sum());
+                Assert.Equal("primary-original", network.LegacyServiceUid);
+                return;
+            }
             var correctedImage = "registry.example/app:v2";
             if (correctUndispatched)
             {
@@ -1549,6 +1683,21 @@ public sealed partial class DurableDeploymentPlanningTests
         internal bool ForeignTeam { get; set; }
         internal bool LabelEdit { get; set; }
         internal string? Team => (string?)objects[Apps + "/installed-api"]!["metadata"]!["labels"]!["team"];
+        private const string Takeover = Apps + "/installed-takeover";
+        internal void SeedTakeover() => objects.Add(Takeover, JsonNode.Parse("""
+            {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"installed-takeover","namespace":"test","uid":"takeover-original","resourceVersion":"47","generation":1},
+             "spec":{"replicas":1,"selector":{"matchLabels":{"app":"takeover"}},
+              "template":{"metadata":{"labels":{"app":"takeover"}},"spec":{"containers":[{"name":"app","image":"registry.example/app:v2"}]}}},
+             "status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1,"conditions":[{"type":"Available","status":"True"}]}}
+            """u8)!.AsObject());
+        internal void AssertTakeover()
+        {
+            Assert.Equal(1, Writes[Takeover]);
+            Assert.Equal("takeover-original", (string?)objects[Takeover]!["metadata"]!["uid"]);
+            Assert.Equal("takeover", (string?)objects[Takeover]!["spec"]!["selector"]!["matchLabels"]!["app"]);
+        }
+        internal void AddPeer() => objects.Add(Apps + "/installed-peer", null);
+        internal string? PeerUid => (string?)objects[Apps + "/installed-peer"]?["metadata"]?["uid"];
         internal string? DeploymentUid => (string?)objects[Apps + "/installed-api"]?["metadata"]?["uid"];
         internal void SetDeploymentUid(string uid) => objects[Apps + "/installed-api"]!["metadata"]!["uid"] = uid;
         internal void SetDeploymentImage(string image) => objects[Apps + "/installed-api"]!["spec"]!["template"]!["spec"]!["containers"]![0]!["image"] = image;
@@ -1595,7 +1744,11 @@ public sealed partial class DurableDeploymentPlanningTests
                 ["uid"] = "rs-" + version + "-uid",
                 ["ownerReferences"] = new JsonArray(new JsonObject { ["apiVersion"] = "apps/v1", ["kind"] = "Deployment", ["name"] = "installed-api", ["uid"] = DeploymentUid, ["controller"] = true })
             },
-            ["spec"] = new JsonObject { ["template"] = template.DeepClone() }
+            ["spec"] = new JsonObject
+            {
+                ["template"] = template.DeepClone(),
+                ["selector"] = objects[Apps + "/installed-api"]!["spec"]!["selector"]!.DeepClone()
+            }
         };
         private static JsonObject Pod(string version, JsonNode template, bool terminating)
         {
@@ -1638,6 +1791,23 @@ public sealed partial class DurableDeploymentPlanningTests
             {
                 var items = new JsonArray();
                 if (path == Apps && objects[Apps + "/installed-api"] is { } deployed) items.Add(deployed.DeepClone());
+                foreach (var id in new[] { "peer", "takeover" })
+                {
+                    var name = "installed-" + id;
+                    if (!objects.TryGetValue(Apps + "/" + name, out var peer) || peer is null) continue;
+                    if (path == Apps) items.Add(peer.DeepClone());
+                    var peerTemplate = peer["spec"]!["template"]!;
+                    if (path.EndsWith("replicasets", StringComparison.Ordinal))
+                    {
+                        var peerSet = ReplicaSet(id, peerTemplate);
+                        peerSet["spec"]!["selector"] = peer["spec"]!["selector"]!.DeepClone();
+                        var reference = peerSet["metadata"]!["ownerReferences"]![0]!;
+                        reference["name"] = name;
+                        reference["uid"] = (string?)peer["metadata"]!["uid"];
+                        items.Add(peerSet);
+                    }
+                    if (path.EndsWith("/pods", StringComparison.Ordinal)) items.Add(Pod(id, peerTemplate, false));
+                }
                 if (previousImageTemplate is not null && path is "/apis/apps/v1/namespaces/test/replicasets" or "/api/v1/namespaces/test/pods")
                 {
                     var currentTemplate = objects[Apps + "/installed-api"]!["spec"]!["template"]!;
@@ -1689,6 +1859,33 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.InRange(Writes[path], 1, 2); Writes[path]++;
                 context.Response.StatusCode = 500;
                 await context.Response.WriteAsync("""{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"InternalError","code":500}""");
+                return true;
+            }
+            if (HttpMethods.IsPatch(context.Request.Method) && path == Takeover && objects[path] is { } currentTakeover)
+            {
+                using var input = new StreamReader(context.Request.Body);
+                var patch = JsonNode.Parse(await input.ReadToEndAsync())!.AsArray();
+                Assert.Equal(new[] { "/metadata/uid", "/metadata/resourceVersion", "/spec/template/spec/containers/0/name" },
+                    patch.Take(3).Select(item => (string?)item!["path"]));
+                Assert.All(patch.Take(3), item => Assert.Equal("test", (string?)item!["op"]));
+                Assert.Equal(new[] { "takeover-original", "47", "app" }, patch.Take(3).Select(item => (string?)item!["value"]));
+                foreach (var item in patch.Skip(3))
+                {
+                    Assert.Equal("add", (string?)item!["op"]);
+                    var field = (string)item!["path"]!;
+                    if (field is "/metadata/labels" or "/metadata/annotations")
+                        currentTakeover["metadata"]![field.Split('/')[2]] = item["value"]!.DeepClone();
+                    else
+                    {
+                        Assert.StartsWith("/spec/template/metadata/labels/", field);
+                        currentTakeover["spec"]!["template"]!["metadata"]!["labels"]![field.Split('/')[5].Replace("~1", "/", StringComparison.Ordinal)] = item["value"]!.DeepClone();
+                    }
+                }
+                currentTakeover["metadata"]!["resourceVersion"] = "48";
+                currentTakeover["metadata"]!["generation"] = 2;
+                currentTakeover["status"]!["observedGeneration"] = 2;
+                Assert.True(Writes.TryAdd(path, 1));
+                await context.Response.WriteAsync(currentTakeover.ToJsonString());
                 return true;
             }
             if (HttpMethods.IsPatch(context.Request.Method) && path == Apps + "/installed-api" && objects[path] is { } deployment)

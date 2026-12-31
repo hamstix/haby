@@ -4,7 +4,8 @@ using Haby.Operator.Contracts;
 namespace Haby.Cli;
 
 internal sealed record CliReconfigureResult(string Application, string Environment, string Status, string Reason,
-    string? PlanId, string? DeploymentId, long? Generation, string[] AffectedWorkloads, int RetainedWorkloads);
+    string? PlanId, string? DeploymentId, long? Generation, string[] AffectedWorkloads, int RetainedWorkloads,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? RemovedWorkloads = null);
 
 internal sealed record CliReconfigureExecution(CliReconfigureResult Result, int Exit, bool AwaitingReadiness = false, bool SuppressOutput = false);
 
@@ -50,6 +51,8 @@ internal sealed partial class CliCommandContext
         var stage = "plan";
         string[] affected = [];
         var retained = 0;
+        int? removed = null;
+        WorkloadSubmissionProgress? inspected = null;
         try
         {
             if (selected is not null)
@@ -137,6 +140,26 @@ internal sealed partial class CliCommandContext
             stage = "submit";
             var submitted = await client.SubmitGenerationAsync(target, ct);
             var submitExit = SubmissionPresentation.Exit(submitted);
+            if (submitted.Reason == "release-readiness-pending")
+            {
+                if (submitted is not
+                    {
+                        Outcome: "stopped", Stage: "Deployment", RequiresInspection: false,
+                        Progress: { HasRemovedWorkloads: true, Submission: "partial" } waiting
+                    } ||
+                    !ValidWorkloadProgress(waiting) || waiting.DeploymentId != target.DeploymentId ||
+                    waiting.Generation != target.Generation || waiting.DesiredGeneration != target.Generation ||
+                    waiting.Total == 0 || waiting.Completed != waiting.Total || !waiting.HasAppliedGeneration ||
+                    waiting.AppliedGeneration < 1 || waiting.AppliedGeneration >= waiting.Generation ||
+                    selected is not null && waiting.ResourcesReadyId != checkpoint ||
+                    inspected is not null && (inspected.RemovedWorkloads != waiting.RemovedWorkloads ||
+                        inspected.AppliedGeneration != waiting.AppliedGeneration || inspected.RetainedWorkloads != waiting.RetainedWorkloads ||
+                        !waiting.Members.Select(item => (item.Component, item.Workload)).ToHashSet()
+                            .SetEquals(inspected.Members.Select(item => (item.Component, item.Workload)))))
+                    return Report("unknown", "invalid-reply", CliApplication.TransportError);
+                removed = waiting.RemovedWorkloads;
+                return Report("pending", submitted.Reason, submitExit);
+            }
             if (submitExit != CliApplication.Success)
                 return Report(submitted.RequiresInspection ? "unknown" : "blocked",
                     submitted.Reason is "adoption-manager-handoff-required" or "replacement-vacancy-unconfirmed" or
@@ -144,6 +167,8 @@ internal sealed partial class CliCommandContext
             if (submitted.Progress is not { } workloads || workloads.DeploymentId != target.DeploymentId ||
                 workloads.Generation != target.Generation || workloads.DesiredGeneration != target.Generation ||
                 selected is not null && workloads.ResourcesReadyId != checkpoint ||
+                inspected is not null && (inspected.RemovedWorkloads != workloads.RemovedWorkloads ||
+                    inspected.HasRemovedWorkloads != workloads.HasRemovedWorkloads) ||
                 workloads.Members.Any(member => !ProfilePresentation.ValidVariant(member.Component) || !ProfilePresentation.ValidVariant(member.Workload)))
                 return Report("unknown", "invalid-reply", CliApplication.TransportError);
             return await WaitAsync(workloads);
@@ -154,6 +179,7 @@ internal sealed partial class CliCommandContext
             if (target is null) throw new InvalidDataException();
             affected = [.. workloads.Members.Select(member => member.Component + "/" + member.Workload)];
             retained = workloads.RetainedWorkloads;
+            removed = workloads.HasRemovedWorkloads ? workloads.RemovedWorkloads : null;
             if (batch) return Report("pending", "awaiting-readiness", CliApplication.Rejected, awaitingReadiness: true);
 
             stage = "wait";
@@ -162,6 +188,11 @@ internal sealed partial class CliCommandContext
             { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = requestId }, ct);
             var waitExit = ObservationPresentation.Exit(false, ready);
             if (ready.RequestId != requestId ||
+                ready.Outcome == "observed" && (ready.HasRemovedWorkloads != workloads.HasRemovedWorkloads ||
+                    ready.RemovedWorkloads != workloads.RemovedWorkloads ||
+                    ready.HasRemovedWorkloads && (ready.RetainedWorkloads != retained || ready.SubmittedId != workloads.SubmittedId ||
+                        !ready.Members.Select(member => member.Subject).ToHashSet(StringComparer.Ordinal)
+                            .SetEquals(affected.Select(workload => "Workload/" + workload)))) ||
                 ready.CurrentApplied && (ready.AppliedGeneration != target.Generation || ready.RetainedWorkloads != retained ||
                     selected is not null && ready.SubmittedId != workloads.SubmittedId ||
                     !ready.Members.Select(member => member.Subject).ToHashSet(StringComparer.Ordinal)
@@ -207,6 +238,14 @@ internal sealed partial class CliCommandContext
             }
             else if (progress is null || selected is not null && saved.WorkloadStage is not null)
                 return Report("pending", "inspection-required");
+            if (workload is not null)
+            {
+                if (workload.HasRemovedWorkloads && (workload.DeploymentId != deployment || workload.Generation != number ||
+                    workload.DesiredGeneration != number || !ValidWorkloadProgress(workload)))
+                    return Report("pending", "inspection-required");
+                inspected = workload;
+                removed = workload.HasRemovedWorkloads ? workload.RemovedWorkloads : null;
+            }
             var actual = progress?.HasAppliedGeneration == true ? progress.AppliedGeneration :
                 selected is not null && workload?.HasAppliedGeneration == true ? workload.AppliedGeneration : (long?)null;
             if (actual == number)
@@ -251,15 +290,16 @@ internal sealed partial class CliCommandContext
         CliReconfigureExecution Report(string status, string reason, int exit = CliApplication.Rejected, bool awaitingReadiness = false, bool suppressOutput = false)
         {
             var result = new CliReconfigureResult(application, environment, batch && status == "unknown" ? "failed" : status,
-                reason, planId, target?.DeploymentId, target?.Generation, affected, retained);
+                reason, planId, target?.DeploymentId, target?.Generation, affected, retained, removed);
             return new(result, exit, awaitingReadiness, suppressOutput);
         }
     }
 
     private static bool ValidWorkloadProgress(WorkloadSubmissionProgress progress)
     {
-        if (progress.Total != progress.Members.Count || progress.RetainedWorkloads < 0 ||
-            progress.Total + (long)progress.RetainedWorkloads is < 1 or > 512 ||
+        if (progress.Total != progress.Members.Count ||
+            !SubmissionPresentation.ValidRoster(progress.Total, progress.RetainedWorkloads,
+                progress.HasRemovedWorkloads ? progress.RemovedWorkloads : null) ||
             progress.Completed != progress.Members.Count(x => x.Submission == "confirmed") ||
             progress.Members.Any(x => !ProfilePresentation.ValidVariant(x.Component) || !ProfilePresentation.ValidVariant(x.Workload) ||
                 x.Submission is not ("notAttempted" or "pending" or "uncertain" or "confirmed")) ||
@@ -291,6 +331,8 @@ internal sealed partial class CliTextPresenter
         if (result.Reason == PlanningPresentation.SelectorReason) _output.WriteLine(PlanningPresentation.UpdateAdvice);
         if (result.Reason is "replacement-vacancy-unconfirmed" or "replacement-proof-unavailable" or "dispatch-pending")
             _output.WriteLine("Inspect the generation, operation and live ownership before resuming the same target with execute. Never repeat an uncertain deletion.");
+        if (result.RemovedWorkloads is { } count)
+            _output.WriteLine($"{(result.Status == "applied" ? "Completed" : "Planned")} Workload removals: {count}");
         if (result.AffectedWorkloads.Length > 0) _output.WriteLine(string.Join(", ", result.AffectedWorkloads));
         if (result.DeploymentId is not null) _output.WriteLine($"Deployment {result.DeploymentId}, generation {result.Generation}");
         else if (result.PlanId is not null) _output.WriteLine($"Plan {result.PlanId}");

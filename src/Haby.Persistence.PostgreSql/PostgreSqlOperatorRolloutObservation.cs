@@ -78,7 +78,8 @@ internal sealed partial class PostgreSqlOperatorRolloutObservation(IDbContextFac
                 result.Ready && !result.Replayed && !suspended && !inactive, result.Ready && !suspended && !inactive, result.Replayed, result.Submitted, result.SavedReady,
                 result.Stop.ToString(), result.Members.Select(x => new GenerationReadinessMember(x.Subject, x.Attempt, x.Deadline,
                     x.Budget.ToString(), x.Observation.Outcome.ToString(), x.Observation.Code, x.Observation.Temporary)).ToArray(), result.Applied && !result.Replayed && result.Ready, result.Applied,
-                result.Retirement, result.AppliedGeneration, result.Applied && suspended && !inactive ? "applied-suspended" : result.CompletionReason, result.RetainedWorkloads);
+                result.Retirement, result.AppliedGeneration, result.Applied && suspended && !inactive ? "applied-suspended" : result.CompletionReason, result.RetainedWorkloads)
+            { RemovedWorkloads = resumes is null && batch is null ? inspected.Release?.RemovedWorkloads : null };
         }
         catch (RolloutRequestConflictException) { return new(GenerationReadinessOutcome.Conflict, request); }
         catch (RolloutPermissionException) { return new(GenerationReadinessOutcome.Refused, request); }

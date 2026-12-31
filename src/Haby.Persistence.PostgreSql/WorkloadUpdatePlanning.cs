@@ -19,7 +19,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
     }
     internal static async Task<bool> HasWorkloadBaselineAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow? owner, CancellationToken token) =>
         owner is not null && await db.DeploymentGenerations.AsNoTracking().AnyAsync(x => x.DeploymentId == owner.Id &&
-            x.Generation == owner.DesiredGeneration && x.InternalEffects, token);
+            (x.Generation == owner.DesiredGeneration || x.Generation == owner.AppliedGeneration) && x.InternalEffects, token);
 
     private static async Task<Dictionary<(Guid, long, string), ResourceObservationReceiptIntegrity.ExactMember>> ReadComparisonOutputsAsync(
         ManifestCatalogDbContext db, Guid deployment, DurableOperationGraph graph, ConfigurationPlanningSnapshot snapshot, CancellationToken token)
@@ -43,8 +43,20 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         return rows.ToDictionary(row => (row.Deployment, row.Generation, row.Operation));
     }
 
-    private sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates,
-        WorkloadMaintenanceBaseline? Stop = null, bool CheckLabels = false);
+    internal sealed record CompanionPlanningObservation(IInternalWorkloadUpdatePlanner Adapter, InternalActionContext Context, WorkloadCompanionUpdate[] Updates,
+        WorkloadMaintenanceBaseline? Stop = null, bool CheckLabels = false, WorkloadCompanionUpdate[]? Approved = null)
+    {
+        internal async Task<WorkloadCompanionUpdate[]> ObserveAsync(DurablePlanningInputs inputs, string version, WorkloadAcquisitionMode mode, CancellationToken token)
+        {
+            if (Stop is { } stop && (Adapter is not IInternalWorkloadMaintenance maintenance ||
+                Context.ConfirmedFact is not { } fact ||
+                await maintenance.CaptureMaintenanceAsync(Context, fact.Intent, fact.Receipt, token) is not { Replicas: 0 } snapshot ||
+                snapshot.Uid != stop.Uid))
+                throw new InvalidDataException("Stopped Workload observation differs.");
+            return Stop is not null && !CheckLabels ? [] :
+                await Adapter.ObserveCompanionUpdatesAsync(Context, inputs, version, Updates, mode, token);
+        }
+    }
 
     internal Task<WorkloadUpdateInventory> CaptureWorkloadUpdateAsync(ManifestCatalogDbContext db,
         ApplicationDeploymentRow owner, DurablePlanningInputs inputs, DurableOperationGraph graph,
@@ -59,17 +71,21 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         string version, IReadOnlyList<IInternalActionHandler> handlers,
         IReadOnlyDictionary<ProviderInput.Workload, IReadOnlyList<ManifestLocalId>> selected, CancellationToken token, long? replacedDesired = null,
         IReadOnlyList<WorkloadReferenceRetirement>? referenceRetirements = null,
-        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null, List<CompanionPlanningObservation>? observe = null)
+        IReadOnlyList<WorkloadReferenceRetirement>? referenceReintroductions = null, List<CompanionPlanningObservation>? observe = null,
+        ReleaseSelection? release = null)
     {
         referenceRetirements ??= graph.WorkloadUpdate?.Document.ReferenceRetirements;
         referenceReintroductions ??= graph.WorkloadUpdate?.Document.ReferenceReintroductions;
         var reintroducing = InternalResourceStage.HasReferenceReintroductions(inputs, graph, referenceReintroductions);
+        var provisioned = replacedDesired is null && (release is not null || graph.Nodes.Count == 0) &&
+            referenceRetirements is not { Count: > 0 } && referenceReintroductions is not { Count: > 0 } &&
+            InternalResourceStage.ProvisionedRelease(inputs, graph, proposal: true);
         var baselineGeneration = replacedDesired is null ? owner.DesiredGeneration : owner.AppliedGeneration;
         if (owner.AppliedGeneration != baselineGeneration || baselineGeneration is null ||
             replacedDesired is not null && (replacedDesired != owner.DesiredGeneration || baselineGeneration != replacedDesired - 1) ||
-            graph.RetainedResources.Count != 0 ||
-            !reintroducing && (graph.Nodes.Count != 0 || graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) ||
-            graph.ReusedResources.Any(x => x.Reintroduced) ||
+            !provisioned && graph.RetainedResources.Count != 0 ||
+            !provisioned && !reintroducing && (graph.Nodes.Count != 0 || graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) ||
+            !provisioned && graph.ReusedResources.Any(x => x.Reintroduced) ||
             graph.Baseline?.Generation != baselineGeneration || graph.Baseline.Deployment.ToString() != owner.Id.ToString())
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.BaselineUnavailable);
         var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id && x.Generation == baselineGeneration, token);
@@ -78,7 +94,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         var proof = baseline.Completion;
         var completion = await db.GenerationStageCheckpoints.AsNoTracking().SingleAsync(x => x.Id == proof.Id, token);
         var previous = source.Inputs();
-        var equivalent = replacedDesired is null && previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
+        var equivalent = release is null && replacedDesired is null && previous.Revision == inputs.Revision && previous.Configuration!.Equals(inputs.Configuration) && previous.Providers.Equals(inputs.Providers);
         if (source.Fingerprint != graph.Baseline.Fingerprint)
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
         var selective = replacedDesired is null && previous.SameProvidersApartFromResourceConnections(inputs) &&
@@ -105,14 +121,46 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 export is not null && (output.Attempt != export.Attempt || !export.Matches(new ExternalOperationOutput(output.Contract, output.Key, output.Payload)))) return null;
             return new(output.Contract, output.Key, output.Payload);
         }
-        var priorUpdate = DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document;
+        var priorGraph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        if (provisioned && !InternalResourceStage.MatchesProvisionedRelease(previous, priorGraph, inputs, graph))
+            throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
+        var priorUpdate = priorGraph.WorkloadUpdate?.Document;
         var roster = await AppliedMemberFacts.ReadRosterAsync(db, source, token);
         var managed = roster.Managed.OrderBy(x => x.Component, StringComparer.Ordinal).ThenBy(x => x.Workload, StringComparer.Ordinal).ToArray();
-        if (managed.Length != selected.Count || managed.Any(x => x.EnvironmentId != source.EnvironmentRecordId || x.ApplicationId != source.ApplicationRecordId) ||
-            managed.Any(x => !selected.Keys.Any(s => s.Component.Value == x.Component && s.Id.Value == x.Workload)))
+        var composition = WorkloadComposition.Compare(previous.Providers.Entries.Keys.OfType<ProviderInput.Workload>(),
+            managed.Select(x => new ProviderInput.Workload(ManifestLocalId.Create(x.Component), ManifestLocalId.Create(x.Workload))),
+            inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>(), selected.Keys);
+        if (provisioned) composition = composition with { ProvisionedTransition = true };
+        var compositionChanged = !composition.Added.IsEmpty || !composition.Removed.IsEmpty;
+        if (compositionChanged != (release is not null) || compositionChanged && (replacedDesired is not null ||
+                release!.Removals.Count != composition.Removed.Length) ||
+            managed.Any(x => x.EnvironmentId != source.EnvironmentRecordId || x.ApplicationId != source.ApplicationRecordId))
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         var appliedFacts = roster.Facts.Where(fact => fact.Role == AppliedMemberFacts.PrimaryRole).ToArray();
         var appliedActions = await AppliedMemberFacts.ReadActionsAsync(db, appliedFacts, token);
+        if (release is not null && composition.Shared.IsEmpty &&
+            (provisioned || referenceRetirements is { Count: > 0 } || referenceReintroductions is { Count: > 0 }))
+        {
+            // A complete replacement (including an empty side) has no shared action to compare inputs.
+            // Require one registered update adapter for every departing and incoming deployment.
+            var contracts = appliedFacts.Select(fact =>
+            {
+                var origin = appliedActions[(fact.ManagedWorkloadId, fact.Role)].Intent;
+                return (Subject: origin.SubjectContract, Kind: origin.ProviderKind, Configuration: origin.ConfigurationContract,
+                    Implementation: origin.Implementation);
+            }).Concat(composition.Added.Select(subject =>
+            {
+                var contract = release.AddedTargets[subject].Contract;
+                return (contract.Subject, Kind: contract.ProviderKind, contract.Configuration, contract.Implementation);
+            })).Distinct().ToArray();
+            if (contracts is not [var required] || handlers.Where(item => item.UpdatesObject &&
+                    (item.Contract.Subject, item.Contract.ProviderKind, item.Contract.Configuration, item.Contract.Implementation) == required)
+                .ToArray() is not [IInternalWorkloadUpdatePlanner planner] ||
+                !planner.SupportsDisjointResourceRelease(previous, inputs, composition,
+                    referenceRetirements?.Select(x => x.Resource).ToArray() ?? [],
+                    referenceReintroductions?.Select(x => x.Resource).ToArray() ?? []))
+                throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.UnsupportedWorkload);
+        }
         var retainedAcquisition = FrozenWorkloadDependencies(managed);
         var appliedVersion = await db.Revisions.AsNoTracking().Where(row => row.ApplicationRecordId == source.ApplicationRecordId &&
             row.LocalRevisionNumber == source.RevisionNumber).Select(row => row.ApplicationVersion).SingleAsync(token);
@@ -145,10 +193,20 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
         WorkloadUpdateObject[]? currentCompanions = null;
         var members = new List<WorkloadUpdateMember>();
+        var removed = new List<WorkloadRemoval>();
+        var additions = composition.Added.Select(subject =>
+        {
+            var addition = release!.Addition(subject) ?? throw new InvalidDataException("Release acquisition required.");
+            if (!release.AddedTargets.TryGetValue(subject, out var target))
+                throw new InvalidDataException("Release addition target missing.");
+            return new WorkloadAddition(addition.Member, addition.Proof,
+                selected[subject].Select(item => item.Value).Order(StringComparer.Ordinal).ToArray(), target.Target, target.Pins);
+        }).ToArray();
         foreach (var stable in managed)
         {
             var subject = new ProviderInput.Workload(ManifestLocalId.Create(stable.Component), ManifestLocalId.Create(stable.Workload));
-            var exact = inputs.Providers.Entries[subject];
+            var retiring = composition.Removed.Contains(subject);
+            var exact = (retiring ? previous : inputs).Providers.Entries[subject];
             var fact = appliedFacts.Single(row => row.ManagedWorkloadId == stable.Id && row.Role == AppliedMemberFacts.PrimaryRole);
             var action = appliedActions[(fact.ManagedWorkloadId, fact.Role)];
             var intent = action.Intent;
@@ -169,17 +227,42 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
                 ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, source, key, action, priorUpdate, token)
             };
             if (retainedAcquisition is not null)
-                oldContext = oldContext with { RetainedAdoption = retainedAcquisition.RequireMember(subject).Member };
+                oldContext = oldContext with { RetainedAdoption = retainedAcquisition.MemberFor(subject) };
             if (handler.ManagedTarget(oldContext) != new InternalManagedTarget(stable.TargetContract, stable.TargetFormat, stable.TargetPayload) ||
                 output.Contract != intent.OutputContract) throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
+            if (retiring)
+            {
+                if (handler is not IInternalWorkloadCorrectionPlanner prior ||
+                    !release!.Removals.TryGetValue(stable.Id, out var facts) ||
+                    facts.SingleOrDefault(item => item.Role == AppliedMemberFacts.PrimaryRole) is not { } primary ||
+                    primary.Operation != intent.OperationId || primary.OriginGeneration != intent.Generation ||
+                    primary.Attempt != action.Attempt.AttemptId || primary.Observation != observation?.Id ||
+                    primary.ReceiptHash != ResourcesReadyCheckpointCodec.Hash(output.Payload))
+                    throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.EvidenceUnavailable);
+                var confirmed = prior.CaptureConfirmedObject(oldContext, intent.Payload, output.Payload);
+                if (handler is not IInternalRemovalPlanner removalPlanner ||
+                    !release.Observations.TryGetValue(stable.Id, out var observationProof))
+                    throw new InvalidDataException("Current removal observation unavailable.");
+                removalPlanner.ValidateRemovalObservation(oldContext.ConfirmedFact!, observationProof);
+                removed.Add(new(stable.Component, stable.Workload, stable.Id, stable.ProviderId, intent.ConfigurationRevision,
+                    new(stable.TargetContract, stable.TargetFormat, stable.TargetPayload), confirmed, facts, maintenance.GetValueOrDefault(stable.Id))
+                { PlacementId = InternalPlacementInput.Decode(exact.Placement!).Id, Observation = observationProof });
+                continue;
+            }
+            if (release is not null)
+            {
+                if (release.Addition(subject) is not null) throw new InvalidDataException("Shared Workload required.");
+                oldContext = oldContext with { ReleaseComposition = composition };
+            }
             var adapter = (IInternalWorkloadUpdatePlanner)handler;
             var named = adapter.UsesCompanionTransitions(oldContext);
-            var delta = adapter.CaptureUpdate(oldContext with
+            oldContext = oldContext with
             {
                 ReferenceRemovals = referenceRetirements?.Select(x => x.Resource).ToArray(),
-                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray(),
-                MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id)
-            }, inputs, version, intent.Payload, output.Payload, named && fact.FactGeneration != source.Generation ? previous : null);
+                ReferenceReintroductions = referenceReintroductions?.Select(x => x.Resource).ToArray()
+            };
+            var delta = adapter.CaptureUpdate(oldContext with { MaintenanceTarget = maintenance.GetValueOrDefault(stable.Id) },
+                inputs, version, intent.Payload, output.Payload, named && fact.FactGeneration != source.Generation ? previous : null);
             var labelsChanged = adapter.ChangesLabels(oldContext, inputs, version);
             var held = maintenance.GetValueOrDefault(stable.Id)?.StopReference is not null;
             if (named || labelsChanged || held && observe is not null)
@@ -187,7 +270,14 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             var frozenCompanions = graph.WorkloadUpdate?.Document.Members.Single(item => item.ManagedIdentity == stable.Id).CompanionUpdates;
             var companions = adapter.CaptureCompanionUpdates(oldContext, previous, appliedVersion, inputs, version, output.Payload, currentCompanions ?? originalObjects, frozenCompanions);
             if (observe is not null && companions is { Length: > 0 })
-                observe.Add(new(adapter, oldContext with { CompanionScope = new(LiveCompanions(currentCompanions!, stable.Id), companions) }, companions));
+            {
+                // Acquisition starts from the declaration even when the approved observation was Adopt.
+                var proposed = frozenCompanions is null ? companions :
+                    adapter.CaptureCompanionUpdates(oldContext, previous, appliedVersion, inputs, version, output.Payload, currentCompanions!)
+                    ?? throw new InvalidDataException("Companion observation input unavailable.");
+                observe.Add(new(adapter, oldContext with { CompanionScope = new(LiveCompanions(currentCompanions!, stable.Id), proposed) },
+                    proposed, Approved: frozenCompanions));
+            }
             var retained = !labelsChanged && maintenance.GetValueOrDefault(stable.Id)?.StopReference is null && (selective || companions is not null) && beforeConfiguration.SameDocuments(afterConfiguration, subject.Component, selected[subject], _rendering, OriginalOutput);
             if (maintenance.GetValueOrDefault(stable.Id) is { StopReference: null, EffectiveReplicas: 0 } && !equivalent && !retained)
                 throw new WorkloadUpdateRefusedException(WorkloadUpdateRefusal.InputChanged);
@@ -268,6 +358,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             publicationInventory.Where(x => equivalent || retainedBindings.Contains(x.Binding)).ToArray(),
             publicationInventory.Where(x => !equivalent && !retainedBindings.Contains(x.Binding)).ToArray())
         {
+            Release = release is null ? null : new(additions, removed.ToArray()),
             ReplacedDesiredGeneration = replacedDesired,
             ReferenceRetirements = referenceRetirements is { Count: > 0 } ? referenceRetirements.ToArray() : null,
             ReferenceReintroductions = referenceReintroductions is { Count: > 0 } ? referenceReintroductions.ToArray() : null
@@ -329,12 +420,19 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
         AppliedResourceState baseline, InternalActionContext context, WorkloadUpdateDocument transition, CancellationToken token)
     {
         var roster = baseline.Roster ?? throw new InvalidDataException("Named companion Applied roster unavailable.");
+        return await ReadAppliedNamedCompanionsAsync(db, baseline.Source, roster, context, transition.RetainedObjects, token);
+    }
+
+    internal static async Task<WorkloadUpdateObject[]> ReadAppliedNamedCompanionsAsync(ManifestCatalogDbContext db,
+        DeploymentGenerationRow source, AppliedMemberFacts.AppliedRoster roster, InternalActionContext context,
+        WorkloadUpdateObject[]? frozen, CancellationToken token)
+    {
         var managed = roster.Managed.Select(row => row.Id).ToArray();
-        var owned = await db.OwnedObjects.AsNoTracking().Where(row => (row.DeploymentId == baseline.Source.DeploymentId || managed.Contains(row.ManagedWorkloadId)) && row.Role.StartsWith("adopted-")).Take(1025).ToArrayAsync(token);
-        if (owned.Length > 1024 || owned.Any(row => row.DeploymentId != baseline.Source.DeploymentId))
+        var owned = await db.OwnedObjects.AsNoTracking().Where(row => (row.DeploymentId == source.DeploymentId || managed.Contains(row.ManagedWorkloadId)) && row.Role.StartsWith("adopted-")).Take(1025).ToArrayAsync(token);
+        if (owned.Length > 1024 || owned.Any(row => row.DeploymentId != source.DeploymentId))
             throw new InvalidDataException("Named companion ownership scope differs.");
         var original = owned.Select(row => new WorkloadUpdateObject(row.ManagedWorkloadId, row.Role, row.Contract, row.Format, row.Payload, row.Generation, row.OperationId)).ToArray();
-        var current = await CurrentCompanionObjectsAsync(db, baseline.Source, roster, original, token, transition.RetainedObjects);
+        var current = await CurrentCompanionObjectsAsync(db, source, roster, original, token, frozen);
         var selected = LiveCompanions(current, context.ManagedIdentity);
         if (!selected.Select(item => item.Role).SequenceEqual(NamedDependencyRoles(context)))
             throw new InvalidDataException("Exact unchanged named companion roster differs.");

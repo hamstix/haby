@@ -58,6 +58,10 @@ public sealed partial class ResourceReferenceKernelTests
     public Task Public_owner_removal_blocks_consumer_commit_under_contention() => ExerciseExportAsync(false);
 
     [Fact]
+    public Task Public_owner_release_adds_peer_without_displacing_a_live_export() =>
+        ExerciseExportAsync(null, withWorkload: true, withPeer: true);
+
+    [Fact]
     public Task Public_image_only_owner_update_preserves_existing_consumer_delivery() => ExerciseExportAsync(null, withWorkload: true);
 
     [Fact]
@@ -81,7 +85,7 @@ public sealed partial class ResourceReferenceKernelTests
         ExerciseExportAsync(null, stockImport: false, refreshExport: true);
 
     private async Task ExerciseExportAsync(bool? consumerFirst, bool withWorkload = false, bool? stockImport = null,
-        bool firstStockUpdate = false, bool refreshExport = false)
+        bool firstStockUpdate = false, bool refreshExport = false, bool withPeer = false)
     {
         var stockConsumer = stockImport.HasValue;
         var catalog = await CreateDatabaseAsync("export_catalog_");
@@ -90,7 +94,7 @@ public sealed partial class ResourceReferenceKernelTests
         var gate = new ExportCommitGate();
         var impactReads = new ImpactReadCounter();
         await using var kubernetes = withWorkload || stockConsumer ? new WorkloadPlanAbsenceFixture() : null;
-        var workload = withWorkload || stockConsumer ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers() : null;
+        var workload = withWorkload || stockConsumer ? DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: withPeer) : null;
         if (kubernetes is not null)
         {
             await kubernetes.StartAsync();
@@ -564,6 +568,27 @@ public sealed partial class ResourceReferenceKernelTests
                 ownerSpec["applicationVersion"] = "2";
                 ownerSpec["manifest"]!["spec"]!["components"]!["worker"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] =
                     "registry.example/events:v2";
+                if (withPeer)
+                {
+                    kubernetes!.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/events-api-observer-main");
+                    ownerSpec["manifest"]!["spec"]!["components"]!["observer"] = JsonNode.Parse("""
+                        {"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/observer:v1"}}}}}
+                        """u8);
+                    var displaced = ownerSpec.DeepClone();
+                    displaced["applicationVersion"] = "remove-live-export";
+                    Assert.True(displaced["manifest"]!["spec"]!.AsObject().Remove("exports"));
+                    var refused = await client.CreatePlanAsync(new()
+                    {
+                        EnvironmentId = "pilot",
+                        Reference = await Import(displaced.ToJsonString()),
+                        Precondition = PlanningPrecondition.ExpectedGeneration,
+                        ExpectedGeneration = committed.Commit.Generation
+                    });
+                    Assert.Equal(PlanningStatus.UnsupportedShape, refused.Status);
+                    Assert.Null(refused.Plan);
+                    Assert.Equal(1, workload.CreateWrites());
+                    Assert.Equal(0, workload.UpdateWrites());
+                }
                 var successor = await client.CreatePlanAsync(new()
                 {
                     EnvironmentId = "pilot",
@@ -581,18 +606,36 @@ public sealed partial class ResourceReferenceKernelTests
                 { DeploymentId = updated.Commit.DeploymentId, Generation = updated.Commit.Generation });
                 Assert.Equal(GenerationExecutionStatus.ResourcesReady, updateResources.Status);
                 await ApplyWorkloadAsync(updated.Commit);
-                Assert.Equal(1, workload.CreateWrites());
+                if (withPeer)
+                {
+                    Assert.Equal(successor.Plan.WorkloadDescription, updated.DesiredGeneration.WorkloadDescription);
+                    Assert.Equal(new[] { WorkloadReleaseAction.Create, WorkloadReleaseAction.Update },
+                        successor.Plan.WorkloadDescription.Items.Select(item => item.Release.Action));
+                }
+                Assert.Equal(withPeer ? 2 : 1, workload.CreateWrites());
                 Assert.Equal(1, workload.UpdateWrites());
                 await using var read = await factory.CreateDbContextAsync();
                 var owner = await read.ApplicationDeployments.AsNoTracking().SingleAsync(x => x.Id == Guid.Parse(committed.Commit.DeploymentId));
                 Assert.Equal(updated.Commit.Generation, owner.AppliedGeneration);
                 var before = await read.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id &&
                     x.Generation == committed.Commit.Generation && x.Contract == workload.Create.Contract.OutputContract);
-                var after = await read.OperationOutputs.AsNoTracking().SingleAsync(x => x.DeploymentId == owner.Id &&
-                    x.Generation == updated.Commit.Generation && x.Contract == workload.Update.Contract.OutputContract);
+                var current = await (from output in read.OperationOutputs.AsNoTracking()
+                                     join intent in read.ActionIntents.AsNoTracking()
+                                         on new { output.DeploymentId, output.Generation, output.OperationId }
+                                         equals new { intent.DeploymentId, intent.Generation, intent.OperationId }
+                                     where output.DeploymentId == owner.Id && output.Generation == updated.Commit.Generation &&
+                                         output.Contract == workload.Update.Contract.OutputContract && intent.LocalId == "main"
+                                     select new { intent.Component, output.Payload }).ToArrayAsync();
+                Assert.Equal(withPeer ? 2 : 1, current.Length);
                 var original = DeploymentIntents.DecodeReceipt(before.Payload);
-                var later = DeploymentIntents.DecodeReceipt(after.Payload);
+                var later = DeploymentIntents.DecodeReceipt(current.Single(item => item.Component == "worker").Payload);
                 Assert.Equal(original.Uid, later.Uid);
+                if (withPeer)
+                {
+                    var peer = DeploymentIntents.DecodeReceipt(current.Single(item => item.Component == "observer").Payload);
+                    Assert.NotEqual(original.Uid, peer.Uid);
+                    Assert.Equal("registry.example/observer:v1", peer.Projection.Image);
+                }
                 Assert.Equal("registry.example/events:v1", original.Projection.Image);
                 Assert.Equal("registry.example/events:v2", later.Projection.Image);
                 observedReads = reads;

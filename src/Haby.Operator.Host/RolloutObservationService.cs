@@ -51,7 +51,7 @@ public sealed partial class ManifestOperatorService
     }
     private static GenerationReadinessReply InvalidObservation(string request) =>
         new() { Outcome = "invalidRequest", RequestId = SafeObservationRequest(request), CompletionReason = "not-ready" };
-    private static GenerationReadinessReply ObservationReply(GenerationReadinessResult value)
+    internal static GenerationReadinessReply ObservationReply(GenerationReadinessResult value)
     {
         var reply = new GenerationReadinessReply
         {
@@ -80,6 +80,7 @@ public sealed partial class ManifestOperatorService
             CompletionReason = value.CompletionReason,
             RetainedWorkloads = value.RetainedWorkloads
         };
+        if (value.RemovedWorkloads is { } removed) reply.RemovedWorkloads = removed;
         if (value.Retirement is { } retirement) reply.RetirementId = retirement.ToString("D");
         if (value.AppliedGeneration is { } applied) reply.AppliedGeneration = applied;
         if (value.Submitted is { } submitted) reply.SubmittedId = submitted.ToString("D");

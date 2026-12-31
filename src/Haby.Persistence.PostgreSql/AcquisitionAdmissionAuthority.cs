@@ -56,7 +56,8 @@ internal static class AcquisitionAdmissionAuthority
         var graph = source.InternalEffects ? DurableOperationGraphCodec.Decode(source.GraphJson) : null;
         var stagedAcquisition = graph is not null && (InternalResourceStage.IsInitialObservedAcquisition(inputs, graph) ||
             InternalResourceStage.HasReferenceReintroductions(inputs, graph));
-        var stagedResource = stagedAcquisition && graph!.Nodes.Any(x => x.Id == operation);
+        var protectedProvision = graph is not null && InternalResourceStage.ProvisionsAlongsideAdoption(inputs, graph);
+        var stagedResource = (stagedAcquisition || protectedProvision) && graph!.Nodes.Any(x => x.Id == operation);
         // Resource observation acceptance owns these same locks in this order.
         if (stagedResource) await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
         if (source.InternalEffects)
@@ -65,7 +66,9 @@ internal static class AcquisitionAdmissionAuthority
             _ = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
             // Workload transitions already own the deployment lock and require
             // the Workload-scoped observation permit at their dispatch barrier.
-            if (stagedAcquisition && !stagedResource)
+            if (protectedProvision && (DeploymentExecutionScope.Current is null ||
+                !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, deployment, generation, token))) return false;
+            if ((stagedAcquisition || protectedProvision) && !stagedResource)
                 return await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == deployment &&
                     x.Generation == generation && x.OperationId == operation.Value && x.SubjectKind == "Workload", token);
         }
@@ -73,8 +76,15 @@ internal static class AcquisitionAdmissionAuthority
         {
             if (source.InternalEffects && !stagedAcquisition)
             {
-                if (graph!.Nodes.Count != 0 || graph.RetainedResources.Count != 0 ||
+                if (protectedProvision)
+                    return stagedResource && await ResourceContinuity.ValidateAsync(db, deployment, graph!, token);
+                if (graph!.Nodes.Count != 0 ||
                     graph.ReusedResources.Count != inputs.Providers.Declaration.Spec.Resources.Count) return false;
+                if (graph.RetainedResources.Count != 0 &&
+                    (!InternalResourceStage.ProvisionedRelease(inputs, graph) ||
+                     !await db.ActionIntents.AsNoTracking().AnyAsync(row => row.DeploymentId == deployment &&
+                         row.Generation == generation && row.OperationId == operation.Value && row.SubjectKind == "Workload", token)))
+                    return false;
                 await AcquisitionMutationGate.LockAsync(db, source.EnvironmentRecordId, source.ApplicationRecordId, token);
                 return await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == deployment && x.DesiredGeneration == generation, token) &&
                     await ResourceContinuity.ValidateAsync(db, deployment, graph, token);

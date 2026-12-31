@@ -119,9 +119,19 @@ internal static class DurableActionCases
                     DeploymentIntents.DecodeReceipt(result.Receipt!).Source == ConfirmationSource.Observation && lost.Counter.Writes == 1 &&
                     history.Attempts is [var attempt] && attempt.Outcome == "Uncertain" && history.Observations is [var observation] && observation.Confirmed &&
                     history.Output?.Payload == result.Receipt, "D02-restored-observation-original-uid-one-write");
+                var intent = DeploymentIntents.Decode(history.Intent.Payload);
                 var reads = lost.Counter.Reads;
-                Check((await actions.ExecuteAsync(lost.Key, token)).Receipt == result.Receipt && lost.Counter.Reads == reads && lost.Counter.Writes == 1,
-                    "D03-terminal-replay-no-api");
+                var checks = lost.Counter.TransactionChecks;
+                lost.Counter.LastGetPath = null;
+                var replay = await actions.ExecuteAsync(lost.Key, token);
+                var after = (await actions.HistoryAsync(lost.Key, token))!;
+                Check(replay.Outcome == InternalActionOutcome.Confirmed && replay.Receipt == result.Receipt &&
+                    lost.Counter.Reads == reads + 1 && lost.Counter.TransactionChecks == checks + 1 &&
+                    lost.Counter.LastGetPath == $"/apis/apps/v1/namespaces/{intent.Namespace}/deployments/{intent.Name}" &&
+                    lost.Counter.Writes == 1 && lost.Counter.Barriers == 1 &&
+                    after.Attempts is [var saved] && saved.AttemptId == history.Attempts.Single().AttemptId && saved.Outcome == "Uncertain" &&
+                    after.Observations is [var confirmation] && confirmation.Id == history.Observations.Single().Id && confirmation.Confirmed &&
+                    after.Output?.Payload == result.Receipt, "D03-terminal-replay-one-deployment-read-no-write");
                 await using var verify = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync(token);
                 Check((await verify.ApplicationDeployments.AsNoTracking().SingleAsync(token)).AppliedGeneration == 1, "D04-applied-remains-baseline");
             }
@@ -651,7 +661,7 @@ internal static class DurableActionCases
         internal DurableOperationKey Key = null!;
         internal int Writes, Reads, Barriers, TransactionChecks;
         internal bool DropResponse, Unavailable;
-        internal string? AcceptedUid;
+        internal string? AcceptedUid, LastGetPath;
     }
     private sealed class BoundaryHandler(Counter counter) : DelegatingHandler
     {
@@ -675,6 +685,7 @@ internal static class DurableActionCases
                     counter.Barriers++;
                 }
             }
+            if (request.Method == HttpMethod.Get) counter.LastGetPath = request.RequestUri.AbsolutePath;
             if (write) counter.Writes++; else counter.Reads++;
             if (counter.Unavailable) throw new HttpRequestException("Injected unavailability.");
             var response = await base.SendAsync(request, token);

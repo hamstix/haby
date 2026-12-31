@@ -95,7 +95,21 @@ internal static class ResourceContinuity
             return await ValidateOrdinaryResourceOutputsAsync(db, deployment, reuse, contracts, codecs, admission,
                 target, reservations, validateMaterial, token, capturedConnections: capturedConnections, groupProofs: groupProofs, replacements: replacements);
         if (prior is not null) return false;
-        foreach (var generation in reuse.ReusedResources.Concat(reuse.RetainedResources).Select(x => x.SourceGeneration).Concat(creationGeneration is { } g ? [g] : []).Distinct())
+        // A first Workload may add its own producers. Resolve existing Resources
+        // through the current Resource-only seal, and validate fresh outputs below.
+        var generations = reuse.ReusedResources.Concat(reuse.RetainedResources).Select(x => x.SourceGeneration)
+            .Concat(creationGeneration is { } g ? [g] : []).Distinct();
+        if (creationGeneration is { } fresh && reuse.Retirement?.Document.ResourceOnly is { } baseline)
+        {
+            if (fresh != baseline.Generation + 1 || reuse.Baseline?.Generation != baseline.Generation ||
+                reuse.Nodes.Count == 0 || reuse.WorkloadUpdate is not null || partialSource is not null ||
+                reuse.ReusedResources.Any(item => item.SourceGeneration >= fresh) ||
+                !await ValidateOrdinaryResourceOutputsAsync(db, deployment, reuse, contracts, codecs, admission, target,
+                    reservations, validateMaterial, token, capturedConnections: connections, groupProofs: groupProofs,
+                    replacements: replacements)) return false;
+            generations = [fresh];
+        }
+        foreach (var generation in generations)
         {
             var source = await db.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
             var inputs = Inputs(source);
@@ -591,6 +605,23 @@ internal static class ResourceContinuity
         return await EvidenceAsync(db, management, token, requireApplied: false, referenceHistory: referenceHistory);
     }
 
+    internal static bool MatchesReturnedAcquisition(DirectResourceAdmission admitted, DurablePlanningInputs inputs,
+        DurableOperationGraph graph, ResourceReuse reuse)
+    {
+        var original = admitted.Inputs.Owned;
+        if (admitted.Management.Id != reuse.ManagementId || admitted.Management.Resource != reuse.Resource.Value ||
+            admitted.Management.SourceGeneration != reuse.SourceGeneration ||
+            admitted.Management.Authority != ResourceLifecycleAuthority.Provisioned ||
+            original.Acquisition != inputs.Acquisitions.Resource(reuse.Resource) ||
+            original.Provider != inputs.Providers.Resource(reuse.Resource)) return false;
+        if (original.Acquisition.Mode == ResourceAcquisitionMode.Provision) return true;
+        return admitted.Management.Origin == ResourceOrigin.Adopted &&
+            original.Acquisition is { Mode: ResourceAcquisitionMode.Adopt, GroupId: not null } &&
+            admitted.Inputs.Members.All(pair => graph.ReusedResources.Any(item => item.Reintroduced && item.Resource == pair.Key) &&
+                pair.Value.Acquisition == inputs.Acquisitions.Resource(pair.Key) &&
+                pair.Value.Provider == inputs.Providers.Resource(pair.Key));
+    }
+
     internal static bool IsOrdinaryResourceUpdate(DurableOperationGraph graph) =>
         (graph.WorkloadUpdate?.Document is { ReplacedDesiredGeneration: null, ReferenceRetirements: null, ReferenceReintroductions: null } ||
          graph.Retirement?.Document is { Shape: "ResourceBaseline", ResourceOnly: not null } ||
@@ -614,6 +645,99 @@ internal static class ResourceContinuity
         return await ValidateCurrentResourceMembershipAsync(db, owner, graph, current.Source, current.Proof, current.Completion?.Id, token, groupProofs);
     }
 
+    internal static async Task<bool> ValidateReleasedProvisionAsync(ManifestCatalogDbContext db,
+        ApplicationDeploymentRow owner, DurableOperationGraph graph, CancellationToken token)
+    {
+        var target = OrdinaryTarget(graph);
+        if (graph.Nodes.Count == 0 || target is null || owner.AppliedGeneration != target ||
+            graph.WorkloadUpdate?.Document.Release is null && graph.Retirement?.Document.ResourceOnly is null) return false;
+        var current = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+        if (current?.Completion is null || !current.Source.InternalEffects || current.Source.Generation != target ||
+            current.Source.GraphJson != DurableOperationGraphCodec.Encode(graph) ||
+            !InternalResourceStage.ProvisionedRelease(current.Inputs, graph) ||
+            !await ValidateCurrentAdmissionsAsync(db, current.Source, current.Inputs, graph, token)) return false;
+        return await ValidateCurrentResourceMembershipAsync(db, owner, graph, current.Source, current.Proof, current.Completion.Id,
+            token, null, provisioned: true);
+    }
+
+    // A reintroduced Reference has a new observation, not a reuse of its retired association.
+    // Only the accepted, completed release can supply this current identity proof.
+    internal static async Task<bool> ValidateReleasedReferenceReintroductionAsync(ManifestCatalogDbContext db,
+        ApplicationDeploymentRow owner, DurableOperationGraph graph, CancellationToken token)
+    {
+        if (graph.WorkloadUpdate?.Document is not
+            {
+                Release: not null, ReferenceReintroductions.Length: > 0, ReferenceRetirements: null,
+                SupersededIncomplete: null, ReplacedDesiredGeneration: null
+            } update || owner.AppliedGeneration != update.TargetGeneration) return false;
+        var current = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+        if (current?.Completion is null || current.Source.Generation != update.TargetGeneration ||
+            current.Source.GraphJson != DurableOperationGraphCodec.Encode(graph) ||
+            !InternalResourceStage.HasReferenceReintroductions(current.Inputs, graph) ||
+            !await ValidateCurrentAdmissionsAsync(db, current.Source, current.Inputs, graph, token)) return false;
+
+        var priorIds = update.ReferenceReintroductions.Select(item => item.Association).ToArray();
+        var retired = await db.ResourceManagement.AsNoTracking().Where(row => priorIds.Contains(row.Id)).ToArrayAsync(token);
+        if (retired.Length != priorIds.Length) return false;
+        foreach (var item in update.ReferenceReintroductions)
+        {
+            var old = retired.Single(row => row.Id == item.Association);
+            if (old.Deployment != owner.Id || old.Environment != owner.EnvironmentRecordId ||
+                old.Application != owner.ApplicationRecordId || old.RetirementGeneration > graph.Baseline!.Generation ||
+                await ReferenceRetirementAuthority.CompletedRetirementAsync(db, old, current.Source.Generation, token) != item)
+                return false;
+        }
+        return await ValidateCurrentResourceMembershipAsync(db, owner, graph, current.Source, current.Proof, current.Completion.Id,
+            token, null, update.ReferenceReintroductions);
+    }
+
+    // A return after the last Reference was detached has no reused Resource to
+    // witness continuity. Bind every fresh head to its own completed retirement.
+    private static async Task<bool> ValidateReferenceReturnAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
+        DurableOperationGraph graph, CancellationToken token)
+    {
+        if (graph.Baseline is not { ConfirmedImportGeneration: null } baseline ||
+            graph.WorkloadUpdate?.Document is not
+            {
+                Release: not null, ReferenceReintroductions.Length: > 0,
+                ReferenceRetirements: null, ReplacedDesiredGeneration: null, SupersededIncomplete: null
+            } update ||
+            update.BaselineGeneration != baseline.Generation || update.TargetGeneration != baseline.Generation + 1 ||
+            update.Deployment != owner.Id || update.Fingerprint != baseline.Fingerprint) return false;
+        if (owner.AppliedGeneration == update.TargetGeneration)
+            return await ValidateReleasedReferenceReintroductionAsync(db, owner, graph, token);
+        if (owner.DesiredGeneration != update.TargetGeneration || owner.AppliedGeneration != baseline.Generation) return false;
+        var current = await DirectResourceAdmission.ReadAppliedStateAsync(db, owner, token);
+        if (current?.Completion is null || current.Source.Generation != baseline.Generation ||
+            current.Source.PlanId != update.Plan || current.Source.Fingerprint != baseline.Fingerprint ||
+            current.Completion.Id != update.Completion || current.Proof.Resources.Count != 0) return false;
+        var source = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.DeploymentId == owner.Id && row.Generation == owner.DesiredGeneration && row.InternalEffects &&
+            row.EnvironmentRecordId == owner.EnvironmentRecordId && row.ApplicationRecordId == owner.ApplicationRecordId, token);
+        if (source is null || source.GraphJson != DurableOperationGraphCodec.Encode(graph)) return false;
+        var inputs = source.Inputs();
+        if (!InternalResourceStage.HasReferenceReintroductions(inputs, graph) ||
+            !await DirectResourceAdmission.IsAcceptedAsync(db, source, inputs, graph, token) ||
+            !await ValidateCurrentAdmissionsAsync(db, source, inputs, graph, token)) return false;
+        var returning = update.ReferenceReintroductions;
+        var heads = await db.CurrentResourceManagement.AsNoTracking().Where(row => row.Environment == owner.EnvironmentRecordId &&
+            row.Application == owner.ApplicationRecordId).Take(returning.Length + 1).ToArrayAsync(token);
+        if (heads.Length != returning.Length || heads.Any(row => row.Deployment != owner.Id || row.SourceGeneration != source.Generation ||
+            row.Origin != ResourceOrigin.Referenced || row.Authority != ResourceLifecycleAuthority.ConsumptionOnly)) return false;
+        var ids = returning.Select(item => item.Association).ToArray();
+        var retired = await db.ResourceManagement.AsNoTracking().Where(row => ids.Contains(row.Id)).ToArrayAsync(token);
+        if (retired.Length != ids.Length) return false;
+        foreach (var item in returning)
+        {
+            var old = retired.Single(row => row.Id == item.Association);
+            if (old.Deployment != owner.Id || old.Environment != owner.EnvironmentRecordId || old.Application != owner.ApplicationRecordId ||
+                !heads.Any(row => row.Resource == item.Resource && row.Id != old.Id) ||
+                await ReferenceRetirementAuthority.CompletedRetirementAsync(db, old, baseline.Generation, token) != item ||
+                !await ReferenceRetirementAuthority.MatchesOriginalAsync(db, old, inputs, token)) return false;
+        }
+        return true;
+    }
+
     internal static async Task<bool> VerifyPendingCorrectionResourcesAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
         DurableOperationGraph graph, PendingCorrectionResourceState current, CancellationToken token, GroupProofs? groupProofs = null) =>
         current.Source.DeploymentId == owner.Id && current.Source.Generation == owner.DesiredGeneration &&
@@ -622,15 +746,20 @@ internal static class ResourceContinuity
 
     private static async Task<bool> ValidateCurrentResourceMembershipAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
         DurableOperationGraph graph, DeploymentGenerationRow source, ResourcesReadyCheckpoint proof, Guid? completion,
-        CancellationToken token, GroupProofs? groupProofs)
+        CancellationToken token, GroupProofs? groupProofs, WorkloadReferenceRetirement[]? reintroduced = null, bool provisioned = false)
     {
         var requirements = graph.ReusedResources.Concat(graph.RetainedResources).ToArray();
-        if (proof.Resources.Count != requirements.Length) return false;
-        var ids = requirements.Select(item => item.ManagementId).ToArray();
+        var fresh = provisioned ? graph.Nodes.Select(node => node.ResourceId.Value).ToHashSet(StringComparer.Ordinal)
+            : (reintroduced ?? []).Select(item => item.Resource).ToHashSet(StringComparer.Ordinal);
+        var added = proof.Resources.Where(result => fresh.Contains(result.Resource)).ToArray();
+        if (proof.Resources.Count != requirements.Length + fresh.Count || added.Length != fresh.Count ||
+            !fresh.SetEquals(added.Select(item => item.Resource))) return false;
+        var ids = requirements.Select(item => item.ManagementId).Concat(added.Select(item => item.ManagementId)).ToArray();
         var rows = await db.CurrentResourceManagement.AsNoTracking().Where(row => ids.Contains(row.Id)).ToArrayAsync(token);
         if (rows.Length != ids.Length) return false;
         var inputs = source.Inputs();
-        if (!inputs.Providers.Declaration.Spec.Resources.Keys.ToHashSet().SetEquals(graph.ReusedResources.Select(item => item.Resource))) return false;
+        if (!inputs.Providers.Declaration.Spec.Resources.Keys.ToHashSet().SetEquals(
+            graph.ReusedResources.Select(item => item.Resource).Concat(fresh.Select(ManifestLocalId.Create)))) return false;
         if (graph.WorkloadUpdate?.Document.ReferenceRetirements is { Length: > 0 } retirements)
         {
             if (completion is null) return false;
@@ -654,6 +783,27 @@ internal static class ResourceContinuity
         var selectedTerminals = DirectResourceAdmission.VerifiedTerminalSelection.Verify(db, admissions, selectedResults, terminalRows);
         if (selectedTerminals is null) return false;
         var groups = groupProofs ?? new GroupProofs();
+        foreach (var result in added)
+        {
+            var admitted = admissions[result.ManagementId];
+            var managed = admitted.Management;
+            if (result.Retained || result.Reintroduced || result.SourceGeneration != source.Generation ||
+                result.SourceFingerprint != source.Fingerprint || managed.Deployment != owner.Id ||
+                managed.Environment != owner.EnvironmentRecordId || managed.Application != owner.ApplicationRecordId ||
+                managed.Resource != result.Resource || managed.SourceGeneration != source.Generation) return false;
+            if (provisioned)
+            {
+                if (managed.Origin != ResourceOrigin.Provisioned || managed.Authority != ResourceLifecycleAuthority.Provisioned ||
+                    admitted.Inputs.Owned.Acquisition.Mode != ResourceAcquisitionMode.Provision ||
+                    await selectedTerminals.ReadAsync(db, admitted, result, token, null) is null) return false;
+                continue;
+            }
+            if (managed.Origin != ResourceOrigin.Referenced || managed.Authority != ResourceLifecycleAuthority.ConsumptionOnly ||
+                managed.Id == reintroduced!.Single(item => item.Resource == result.Resource).Association) return false;
+            var group = await ResourceObservationReceiptIntegrity.ReadGroupInDecisionAsync(db, admitted, groups, token,
+                sharedSnapshot: false, selected: selectedTerminals);
+            if (group is null || await selectedTerminals.ReadAsync(db, admitted, result, token, group) is null) return false;
+        }
         foreach (var reuse in requirements)
         {
             var retained = graph.RetainedResources.Contains(reuse);
@@ -667,6 +817,9 @@ internal static class ResourceContinuity
             var expected = proof.Resources.SingleOrDefault(item => item.ManagementId == managed.Id && item.Resource == managed.Resource);
             if (expected is null || expected.Retained != retained || expected.Reintroduced != reuse.Reintroduced) return false;
             var admitted = admissions[managed.Id];
+            if (reuse.Reintroduced && source.InternalEffects && graph.WorkloadUpdate?.Document.Release is not null &&
+                admitted.Inputs.Owned.Acquisition.Mode == ResourceAcquisitionMode.Adopt &&
+                !MatchesReturnedAcquisition(admitted, inputs, graph, reuse)) return false;
             var group = admitted.Inputs.Owned.Acquisition.Mode == ResourceAcquisitionMode.Provision ? null :
                 await ResourceObservationReceiptIntegrity.ReadGroupInDecisionAsync(db, admitted, groups, token, sharedSnapshot: groupProofs is not null, selected: selectedTerminals);
             if (admitted.Inputs.Owned.Acquisition.Mode != ResourceAcquisitionMode.Provision && group is null) return false;
@@ -686,6 +839,12 @@ internal static class ResourceContinuity
         if (graph.Baseline is not { } baseline || Guid.Parse(baseline.Deployment.ToString()) != deployment) return false;
         var owner = await db.ApplicationDeployments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == deployment, token);
         if (owner is null) return false;
+        if (graph.ReusedResources.Count == 0 && graph.WorkloadUpdate?.Document.ReferenceReintroductions is { Length: > 0 })
+            return await ValidateReferenceReturnAsync(db, owner, graph, token);
+        if (owner.AppliedGeneration == OrdinaryTarget(graph) && graph.Nodes.Count > 0 &&
+            (graph.WorkloadUpdate?.Document is { Release: not null, ReferenceReintroductions: null } ||
+                graph.Retirement?.Document.ResourceOnly is not null))
+            return await ValidateReleasedProvisionAsync(db, owner, graph, token);
         if ((IsOrdinaryResourceUpdate(graph) || IsCompletedReferenceRetirement(graph) || graph.HasIncompleteSupersession) && owner.AppliedGeneration == OrdinaryTarget(graph))
             return await ValidateCompletedResourceUpdateAsync(db, owner, graph, token, groupProofs);
         if (graph.HasIncompleteSupersession && owner.DesiredGeneration == OrdinaryTarget(graph))
@@ -836,6 +995,7 @@ internal static class ResourceContinuity
         // still requires the pinned predecessor and exact empty inventory above.
         return requirements.Length > 0 || inventory.Count == 0 &&
             (graph.HasIncompleteSupersession && graph.Nodes.Count == 0 ||
+             InternalResourceStage.FinalReferenceRetirement(graph) ||
              !previous.InternalEffects && DurableActionAdmission.IsResourceFreeStage(accepted, previousGraph));
     }
 

@@ -42,6 +42,17 @@ and previous build for inspection and initialize a separately named fresh
 catalog for that installation. A catalog with no such proof can migrate in
 place. The catalog cutover leaves existing Kubernetes objects untouched.
 
+Before enabling [release composition](#change-an-installed-release), stop
+the previous Host, back up the catalog and apply the
+`WithdrawInstalledWorkloads` migration. Use matching Host and CLI builds.
+This build requires explicit evidence of the original Workload acquisition,
+including direct Create. The migration cannot reconstruct missing evidence
+from an earlier alpha catalog. Affected operations will fail closed. Keep
+the previous build and backup for inspection. For an incompatible development
+catalog, initialize a separate fresh catalog under
+[ADR-033](../adr/0033-development-compatibility-and-catalog-resets.md).
+A new catalog does not acquire or remove existing external objects.
+
 The operator host and `habyctl` are an internal alpha interface for a single
 Haby instance. The host listens only on IPv4 loopback with HTTP/2. TLS is
 enabled by default and can be explicitly disabled for local debugging. Administrative
@@ -533,6 +544,51 @@ commands below when recovery must stay on the original generation. A pending
 or uncertain result does not establish that an external action failed.
 Only connection, authentication and context settings are local.
 
+### Change an installed release
+
+Import the complete target revision. Use the current generation as the Plan
+precondition. Review the same Workload actions and object targets at Plan and
+Commit, including the Provider, namespace, kind, physical name and any pinned
+UID. Check each update's Deployment and delivery details. For example, a
+single Plan can update `api/main`, create `consumer/main` and delete
+`worker/main`. Renaming a Component means creating the new member and
+deleting the old one. Resolve physical name collisions before approval.
+
+A new Workload appears as **Create**. Review its individual objects too.
+The default requires vacant names. To take over an existing object, use
+`workloads.mode` set to `adopt-or-create` in the acquisition JSON and verify
+the **Adopt** action and exact UID. Stop the previous manager before
+confirming `adoption_manager_handoff` on the exact `SubmitGeneration` RPC.
+The approval covers the frozen selection. A different live object requires
+a new review.
+
+After Commit, run the Resource stage for that generation. Submit prepares
+the new delivery and advances the Workloads. If Submit reports
+`release-readiness-pending`, inspect the replacements and submit the same
+generation again when ready. A stopped or uncertain operation requires
+inspection. Do not retry by name or issue a manual delete to clear it.
+Wait checks readiness and confirms the previous recipients are gone before
+closing obsolete access and recording Applied. Old access can remain valid
+after Submit. Read the [Wait result](233-operator-readiness-observation.md)
+before treating the change as complete.
+
+Submit progress and Wait JSON include `removedWorkloads` only for planned
+withdrawals. This counts Workloads, even if each has several objects. Use
+`currentApplied` to confirm completion. A release removing the last Workload
+can have zero current targets and a positive removal count. The Application
+can keep Resources without a Workload. After Applied, adding the same name
+creates a fresh identity and grants. Previous Stop or Scale state does not
+carry over.
+
+Resource policy applies separately. For example, the first Workload can
+arrive alongside a new database while an existing database is reused. A
+complete database and login group can remain reserved under Retain when
+its consumer leaves. Reuse requires the exact association and current
+rights. Removing a Reference closes local delivery without deleting the
+external object. Keep coupled groups intact and preserve peer deliveries
+and exports. Unsupported combinations stop at planning. Removing a
+Component alone never authorizes purging storage.
+
 ### Explicit desired-state acceptance
 
 With the same prepared Environment, sealed Provider configuration revision
@@ -643,8 +699,9 @@ operator authentication and server-derived grant attribution follow ADR-043.
 ### Remove a Reference from a managed Workload
 
 Import a revision that removes the local Reference and removes or retargets its
-affected Bindings. Keep peer Resources, unrelated Bindings and the Workload
-target unchanged. Create a Plan against the current Applied generation. The
+affected Bindings. For a Reference-only edit, keep peer Resources, unrelated
+Bindings and the Workload target unchanged. For a combined change, also
+review the [release actions](#change-an-installed-release). Create a Plan against the current Applied generation. The
 Plan lists each exact Reference association it will retire. An active unmanaged
 document grant consuming the association blocks the transition until the grant
 expires or an administrator explicitly revokes it.

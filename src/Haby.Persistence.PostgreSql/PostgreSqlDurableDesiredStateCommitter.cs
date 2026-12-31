@@ -25,6 +25,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         Guid? deployment;
         bool active;
         RetainedWorkloadObservation? observed = null;
+        PostgreSqlDurableDeploymentPlanner.ReleaseCheck? release = null;
         await using (var db = await contexts.CreateDbContextAsync(token))
         {
             var plan = await db.DurablePlans.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, token);
@@ -42,11 +43,14 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             try
             {
                 var frozenGraph = DurableOperationGraphCodec.Decode(plan.GraphJson);
-                if (frozenGraph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
+                if (frozenGraph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true } || frozenGraph.WorkloadUpdate?.Document.Release is not null)
                 {
                     if (mode != DeploymentAdmissionMode.Operator || frozenGraph.ReplacementApproval(planId, plan.Fingerprint) != replacementApproval)
                         return new DurableCommitResult.UnsupportedShape();
-                    var status = await planner.CheckOperatorPlanAsync(planId, handlers!, token);
+                    if (frozenGraph.WorkloadUpdate?.Document.Release is not null)
+                        release = PostgreSqlDurableDeploymentPlanner.ReleaseCheck.Capture(plan);
+                    var status = release is null ? await planner.CheckOperatorPlanAsync(planId, handlers!, token)
+                        : await planner.CheckReleasePlanAsync(planId, handlers!, release, token);
                     if (status != DurablePlanCurrentStatus.Current)
                         return await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true)
                             ?? (status == DurablePlanCurrentStatus.PlanStale ? new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged)
@@ -62,11 +66,11 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
             }
         }
         if (deployment is null)
-            return (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed))!;
+            return (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed, release: release))!;
         if (active && await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, conflictOnly: true) is { } refused)
             return refused;
         return await serialization.RunDeploymentAsync(ApplicationDeploymentId.Parse(deployment.Value.ToString()),
-            async () => (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed))!, token);
+            async () => (await CommitCoreAsync(planId, actor, mode, token, replacementApproval, handlers, observed: observed, release: release))!, token);
     }
 
     private static async Task<DurableCommitResult?> ReplayDirectPlanAsync(ManifestCatalogDbContext db, DurablePlanRow plan, CancellationToken token)
@@ -122,7 +126,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
     private async ValueTask<DurableCommitResult?> CommitCoreAsync(DeploymentPlanId planId, string actorId, DeploymentAdmissionMode mode, CancellationToken cancellationToken,
         string? replacementApproval, IReadOnlyList<IInternalActionHandler>? handlers = null,
-        bool conflictOnly = false, RetainedWorkloadObservation? observed = null)
+        bool conflictOnly = false, RetainedWorkloadObservation? observed = null,
+        PostgreSqlDurableDeploymentPlanner.ReleaseCheck? release = null)
     {
         ArgumentNullException.ThrowIfNull(planId);
         PostgreSqlDurableDeploymentPlanner.ValidateActor(actorId);
@@ -184,6 +189,11 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                 return new DurableCommitResult.ExecutionInProgress();
         }
         if (conflictOnly) return null;
+        if ((proposedUpdate?.Release is null) != (release is null) ||
+            release is not null && (mode != DeploymentAdmissionMode.Operator || !plan.InternalEffects ||
+                plan.DirectReplacementFingerprint is not null || plan.DirectExpectedGeneration is not > 0 ||
+                release != PostgreSqlDurableDeploymentPlanner.ReleaseCheck.Capture(plan)))
+            return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
         if (!PostgreSqlDurableDeploymentPlanner.Matches(change, actual))
             return new DurableCommitResult.PlanStale(PlanCommitStaleReason.DeploymentPreconditionChanged);
         if (plan.DirectReplacementFingerprint is not null)
@@ -197,7 +207,10 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         }
         if (actual is not null)
         {
-            if (correctiveIntent is null && mode == DeploymentAdmissionMode.ResourceOnly && await PostgreSqlDurableDeploymentPlanner.HasWorkloadBaselineAsync(context, actual, cancellationToken)) return new DurableCommitResult.UnsupportedShape();
+            // Operator admission can also receive a Resource-only Plan. It cannot replace
+            // an installed Workload generation without authenticated retirement.
+            if (!internalEffects && await PostgreSqlDurableDeploymentPlanner.HasWorkloadBaselineAsync(context, actual, cancellationToken))
+                return new DurableCommitResult.UnsupportedShape();
             if (replaced is null && correctiveIntent is null && actual.AppliedGeneration != actual.DesiredGeneration) return new DurableCommitResult.PlanInputUnavailable();
             if (replaced is null && correctiveIntent is null && !await PostgreSqlDurableDeploymentPlanner.HasAppliedBaselineProofAsync(context, actual.Id, actual.DesiredGeneration, cancellationToken))
                 return new DurableCommitResult.PlanInputUnavailable();
@@ -295,7 +308,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         var resourceInputs = internalEffects ? InternalResourceStage.Project(inputs) : inputs;
         var spec = internalEffects ? resourceInputs.Configuration!.Manifest.Spec : declaration.Spec;
         if (internalEffects && ((!emptyStage && actual is null && !InternalResourceStage.IsInitialWithResources(inputs, graph)) ||
-            graph.Nodes.Count != 0 && !InternalResourceStage.HasResourceOperations(inputs, graph) || graph.RetainedResources.Count != 0 ||
+            graph.Nodes.Count != 0 && !InternalResourceStage.HasResourceOperations(inputs, graph) ||
+            graph.RetainedResources.Count != 0 && !InternalResourceStage.ProvisionedRelease(inputs, graph) ||
             !await planner.ValidateInternalProvidersAsync(context, inputs, cancellationToken) ||
             !await planner.AdmitInternalWorkloadsAsync(context, inputs, manifestRow.ApplicationVersion, handlers ?? [], cancellationToken, graph)))
             return new DurableCommitResult.PlanInputUnavailable();
@@ -324,7 +338,8 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
 
         try
         {
-            if ((!emptyStage || configurationOnly && graph.Baseline is not null) &&
+            if ((!emptyStage || configurationOnly && graph.Baseline is not null ||
+                InternalResourceStage.RetainedOnly(inputs, graph) || InternalResourceStage.FinalReferenceRetirement(graph)) &&
                 !await planner.ValidateGraphAsync(context, spec, resourceInputs, graph, cancellationToken, change))
                 return graph.Baseline is null ? new DurableCommitResult.PlanInputUnavailable() : new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
         }
@@ -350,6 +365,12 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
                             return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged);
                     }
                     catch (InvalidDataException) { return new DurableCommitResult.PlanStale(PlanCommitStaleReason.FrozenInputsChanged); }
+                }
+                else if (release is not null)
+                {
+                    // AdmitInternalWorkloadsAsync already recaptured the full release under these locks.
+                    if (actual is null || !planner.CanReviewRelease(inputs, graph, PostgreSqlManifestImportStore.Rehydrate(manifestRow), cancellationToken))
+                        return new DurableCommitResult.PlanInputUnavailable();
                 }
                 else
                 {
@@ -384,7 +405,7 @@ public sealed class PostgreSqlDurableDesiredStateCommitter(
         if (actual is not null)
         {
             var previous = await context.DeploymentGenerations.AsNoTracking().SingleAsync(x => x.DeploymentId == actual.Id && x.Generation == actual.DesiredGeneration, cancellationToken);
-            unchanged = replaced is null && correctiveIntent is null && previous.RevisionNumber == plan.RevisionNumber && previous.ConfigurationJson == plan.ConfigurationJson &&
+            unchanged = release is null && replaced is null && correctiveIntent is null && previous.RevisionNumber == plan.RevisionNumber && previous.ConfigurationJson == plan.ConfigurationJson &&
                 previous.Inputs().Providers.Equals(inputs.Providers) &&
                 graph.Nodes.Count == 0 && (previous.Inputs().Acquisitions.Equals(inputs.Acquisitions) ||
                     SameWorkloadGeneration(plan, graph, previous));

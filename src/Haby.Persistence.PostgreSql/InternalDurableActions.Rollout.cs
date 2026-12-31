@@ -35,7 +35,7 @@ internal sealed partial class InternalDurableActions
         await using var tx = await db.Database.BeginTransactionAsync(token);
         var stage = await DurableAggregateCompletion.VerifiedEmptyStage.ReadLockedAsync(db, accepted, resourceAdmission, token);
         var source = stage.Source;
-        var targets = Targets(source, out var retainedWorkloads, out _);
+        var targets = Targets(source, out var retainedWorkloads, out var graph);
         var members = resumes ?? targets.Select(x => new RolloutResume(x, Guid.Empty)).ToArray();
         var input = RolloutJson.Encode(new RolloutRequest(resumes is null ? "Observe" : "Resume", actor, options, members, recipientOptions));
         if (Encoding.UTF8.GetByteCount(input) > 131072) throw new InvalidDataException("Observation request too large.");
@@ -46,7 +46,7 @@ internal sealed partial class InternalDurableActions
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
             var completed = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
-            var historical = previous.Payload is not null ? RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length) : new RolloutResult(false, completed.Submitted,
+            var historical = previous.Payload is not null ? RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length, graph.WorkloadUpdate?.Document) : new RolloutResult(false, completed.Submitted,
                 completed.SavedReady, RolloutStop.Interrupted, targets.Select(x => new RolloutMember(x, null, null, RolloutBudget.Active,
                     new(RolloutOutcome.NotObserved, "not-observed"))).ToArray(), Retirement: completed.Id, AppliedGeneration: source.Generation, RetainedWorkloads: retainedWorkloads);
             if (historical.Submitted is { } submitted && submitted != completed.Submitted || historical.SavedReady is { } ready && ready != completed.SavedReady ||
@@ -60,7 +60,7 @@ internal sealed partial class InternalDurableActions
         {
             if (previous.InputJson != input) throw publicRequest ? new RolloutRequestConflictException() : new InvalidDataException("Conflicting observation idempotency request.");
             var saved = await SavedReadyAsync(db, set, token);
-            var replay = previous.Payload is null ? Result(set, saved?.Id, RolloutStop.Interrupted, new Dictionary<string, RolloutObservation>()) : RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length);
+            var replay = previous.Payload is null ? Result(set, saved?.Id, RolloutStop.Interrupted, new Dictionary<string, RolloutObservation>()) : RolloutJson.Decode(previous.Payload, retainedWorkloads, targets.Length, graph.WorkloadUpdate?.Document);
             return new(set, previous, replay with { Replayed = true }, 0); // No duplicate network work, including interrupted reservations.
         }
         if (!await db.ApplicationDeployments.AsNoTracking().AnyAsync(x => x.Id == source.DeploymentId && x.DesiredGeneration == source.Generation, token))

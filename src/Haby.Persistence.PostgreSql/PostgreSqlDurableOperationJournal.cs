@@ -34,16 +34,22 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
         {
             var id = Guid.Parse(deployment.ToString());
             var registrations = outputContracts.ToArray(); var typedCodecs = (codecs ?? []).ToArray();
+            var provisionedDispatch = false;
             if (!internalResourceStage && DeploymentExecutionScope.Current is not null)
             {
                 await using var exact = await contexts.CreateDbContextAsync(cancellationToken);
                 var source = await exact.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(row =>
                     row.DeploymentId == id && row.Generation == generation.Value, cancellationToken);
-                if (source is { InternalEffects: true } &&
-                    InternalResourceStage.HasReferenceReintroductions(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson)))
-                    internalResourceStage = true;
+                if (source is { InternalEffects: true })
+                {
+                    var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+                    var inputs = source.Inputs();
+                    provisionedDispatch = ScopedWorkloadExecution(source, inputs, graph) &&
+                        InternalResourceStage.ProvisionedRelease(inputs, graph) && graph.Nodes.Any(node => node.Id == operation);
+                    internalResourceStage = provisionedDispatch || InternalResourceStage.HasReferenceReintroductions(inputs, graph);
+                }
             }
-            if (internalResourceStage)
+            if (internalResourceStage && !provisionedDispatch)
             {
                 await using var check = await contexts.CreateDbContextAsync(cancellationToken);
                 // Preserve existing Provision/internal behavior. Explicit import capability is never optional.
@@ -123,7 +129,9 @@ public sealed class PostgreSqlDurableOperationJournal(IDbContextFactory<Manifest
                 return await DurableAggregateCompletion.ReadAsync(db, source, cancellationToken, internalResourceStage: internalStage, completedRead: true) is not null
                     ? await ProgressAsync(deployment, generation, CancellationToken.None) : null;
             if (internalStage) _ = await InternalGenerationAuthority.RequireStageAsync(db, source, cancellationToken);
-            using var verification = executionStage && !usualStage
+            // The aggregate has no operation ID. Obtain its own full protected-group
+            // verification after the last operation, under this exact execution.
+            using var verification = executionStage && (!usualStage || InternalResourceStage.ProvisionsAlongsideAdoption(inputs, graph))
                 ? await ValidateInternalReuseAsync(deployment, generation, admission, cancellationToken)
                 : await PostgreSqlReuseVerificationScopes.VerifyAsync(contexts, outputContracts, codecs ?? [], reuseVerifiers ?? [],
                     () => admission, deployment, generation, cancellationToken);

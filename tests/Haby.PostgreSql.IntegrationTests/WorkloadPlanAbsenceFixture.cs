@@ -86,6 +86,16 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
         Assert.Equal(expected, Volatile.Read(ref tokenReviews));
     }
 
+    internal string? OccupiedAccount { get; set; }
+    internal string? OccupiedDeployment { get; set; }
+    internal int NamedReads(string path) => namedReads[path];
+
+    internal void AssertNamedReads(string path, int expected)
+    {
+        Assert.Empty(unexpected);
+        Assert.Equal(expected, namedReads[path]);
+    }
+
     internal void AssertReads(int perObject)
     {
         Assert.Empty(unexpected);
@@ -126,13 +136,147 @@ internal sealed class WorkloadPlanAbsenceFixture : IAsyncDisposable
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
+    internal JsonObject? RetiringAccount { get; set; }
+    internal JsonObject? RetiringDeployment { get; set; }
+    internal string RemovalNamespace { get; set; } = "scope-uid";
+
+    internal bool AcceptWithdrawal { get; set; }
+    internal bool AmbiguousControllerResult { get; set; }
+    private readonly ConcurrentQueue<string> deletes = new();
+    private readonly ConcurrentDictionary<string, bool> absent = new();
+
+    internal void AssertWithdrawal(params string[] paths)
+    {
+        Assert.Empty(unexpected);
+        Assert.Equal(paths, deletes.ToArray());
+        Assert.Equal(paths.Length, absent.Count);
+    }
+
+    internal void NextWithdrawal(string deployment, string account)
+    {
+        AssertWithdrawal(deployment, account);
+        Assert.True(absent.ContainsKey(deployment) && absent.ContainsKey(account));
+        deletes.Clear();
+        absent.Clear();
+        RetiringDeployment = RetiringAccount = null;
+        AcceptWithdrawal = false;
+    }
+
+    private async Task<bool> WithdrawalAsync(HttpContext context, string path, string deployment, string account)
+    {
+        if (context.Request.Headers.Authorization.ToString() != "Bearer fixture-token")
+        {
+            unexpected.Enqueue("unauthenticated");
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return true;
+        }
+        var controller = path == deployment;
+        context.Response.ContentType = "application/json";
+        if (HttpMethods.IsDelete(context.Request.Method))
+        {
+            var index = deletes.Count;
+            deletes.Enqueue(path);
+            Assert.Equal(index switch { 0 => deployment, 1 => account, _ => "no-more-deletes" }, path);
+            var prior = controller ? RetiringDeployment! : RetiringAccount!;
+            var options = await JsonNode.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+            if (controller) Assert.Equal("Foreground", options!["propagationPolicy"]!.GetValue<string>());
+            foreach (var key in new[] { "uid", "resourceVersion" })
+                Assert.Equal(prior["metadata"]![key]!.GetValue<string>(), options!["preconditions"]![key]!.GetValue<string>());
+            Assert.True(absent.TryAdd(path, true));
+            if (controller && AmbiguousControllerResult)
+            {
+                context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                await context.Response.WriteAsync("""{"apiVersion":"v1","kind":"Status","status":"Failure","code":500}""");
+                return true;
+            }
+            await context.Response.WriteAsync("""{"apiVersion":"v1","kind":"Status","status":"Success","code":200}""");
+            return true;
+        }
+        if (!HttpMethods.IsGet(context.Request.Method)) return false;
+        if ((controller || path == account) && absent.ContainsKey(path))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            await context.Response.WriteAsync(new JsonObject
+            {
+                ["apiVersion"] = "v1", ["kind"] = "Status", ["status"] = "Failure", ["reason"] = "NotFound", ["code"] = 404,
+                ["details"] = new JsonObject
+                {
+                    ["name"] = path.Split('/')[^1], ["group"] = controller ? "apps" : "",
+                    ["kind"] = controller ? "deployments" : "serviceaccounts"
+                }
+            }.ToJsonString());
+            return true;
+        }
+        if (absent.IsEmpty || path is not ("/apis/apps/v1/namespaces/test/deployments" or
+            "/apis/apps/v1/namespaces/test/replicasets" or "/apis/apps/v1/namespaces/test/statefulsets" or
+            "/apis/apps/v1/namespaces/test/daemonsets" or "/apis/batch/v1/namespaces/test/jobs" or
+            "/apis/batch/v1/namespaces/test/cronjobs" or "/api/v1/namespaces/test/pods" or
+            "/api/v1/namespaces/test/replicationcontrollers" or "/api/v1/namespaces/test/services")) return false;
+        Assert.Equal("512", context.Request.Query["limit"].ToString());
+        await context.Response.WriteAsync("""{"metadata":{"resourceVersion":"9"},"items":[]}""");
+        return true;
+    }
+
     private async Task ObserveAsync(HttpContext context)
     {
         var path = context.Request.Path.Value!;
         if (namedNetwork is not null && await namedNetwork(context)) return;
+        if (RetiringDeployment is { } retiring)
+        {
+            var name = retiring["metadata"]!["name"]!.GetValue<string>();
+            var deployment = "/apis/apps/v1/namespaces/test/deployments/" + name;
+            if (AcceptWithdrawal && await WithdrawalAsync(context, path, deployment,
+                "/api/v1/namespaces/test/serviceaccounts/" + name + "-runtime")) return;
+            JsonNode? result = (context.Request.Method, path) switch
+            {
+                ("POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews") =>
+                    JsonNode.Parse("""{"status":{"userInfo":{"username":"operator"}}}"""u8),
+                ("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews") =>
+                    JsonNode.Parse("""{"status":{"allowed":true}}"""u8),
+                ("GET", "/api/v1/namespaces/test") => new JsonObject
+                {
+                    ["metadata"] = new JsonObject { ["name"] = "test", ["uid"] = RemovalNamespace },
+                    ["status"] = new JsonObject { ["phase"] = "Active" }
+                },
+                ("GET", "/apis/autoscaling/v2/namespaces/test/horizontalpodautoscalers") =>
+                    JsonNode.Parse("""{"metadata":{"resourceVersion":"1"},"items":[]}"""u8),
+                ("GET", _) when path == deployment => retiring,
+                ("GET", _) when path == "/api/v1/namespaces/test/serviceaccounts/" + name + "-runtime" => RetiringAccount,
+                _ => null
+            };
+            if (result is not null)
+            {
+                if (path == deployment || result == RetiringAccount) namedReads.AddOrUpdate(path, 1, (_, count) => count + 1);
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(result.ToJsonString());
+                return;
+            }
+        }
         if (HttpMethods.IsGet(context.Request.Method) && namedReads.ContainsKey(path))
         {
             namedReads.AddOrUpdate(path, 1, (_, count) => count + 1);
+            if (path == OccupiedDeployment)
+            {
+                context.Response.ContentType = "application/json";
+                var deployment = JsonNode.Parse("""
+                    {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"namespace":"test","uid":"new-owner","resourceVersion":"1"},
+                     "spec":{"replicas":1,"selector":{"matchLabels":{"app":"installed"}},
+                      "template":{"metadata":{"labels":{"app":"installed"}},"spec":{"containers":[{"name":"app","image":"registry.example/app:v1"}]}}}}
+                    """u8)!;
+                deployment["metadata"]!["name"] = path.Split('/')[^1];
+                await context.Response.WriteAsync(deployment.ToJsonString());
+                return;
+            }
+            if (path == OccupiedAccount)
+            {
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(new JsonObject
+                {
+                    ["apiVersion"] = "v1", ["kind"] = "ServiceAccount",
+                    ["metadata"] = new JsonObject { ["namespace"] = "test", ["name"] = path.Split('/')[^1], ["uid"] = "new-owner" }
+                }.ToJsonString());
+                return;
+            }
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             context.Response.ContentType = "application/json";
             await context.Response.WriteAsync("""{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}""");

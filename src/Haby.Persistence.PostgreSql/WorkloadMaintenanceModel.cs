@@ -8,6 +8,7 @@ internal sealed class WorkloadMaintenanceRequestRow
     public Guid DeploymentId { get; set; }
     public long Generation { get; set; }
     public required string Kind { get; set; }
+    public required string MemberFingerprint { get; set; }
     public string? Component { get; set; }
     public string? Workload { get; set; }
     public Guid? ExpectedStopReference { get; set; }
@@ -47,9 +48,10 @@ public sealed partial class ManifestCatalogDbContext
     {
         model.Entity<WorkloadMaintenanceRequestRow>(e =>
         {
-            e.ToTable("workload_maintenance_requests", t => t.HasCheckConstraint("CK_maintenance_request", "kind IN ('Stop', 'Start', 'Restart', 'Scale') AND ((kind = 'Scale' AND target_replicas IS NOT NULL AND target_replicas BETWEEN 0 AND 10000) OR (kind <> 'Scale' AND target_replicas IS NULL)) AND generation > 0 AND (expected_generation IS NULL OR expected_generation > 0) AND (expected_stop_reference IS NULL OR kind = 'Start')"));
+            e.ToTable("workload_maintenance_requests", t => t.HasCheckConstraint("CK_maintenance_request", "member_fingerprint ~ '^[A-F0-9]{64}$' AND kind IN ('Stop', 'Start', 'Restart', 'Scale') AND ((kind = 'Scale' AND target_replicas IS NOT NULL AND target_replicas BETWEEN 0 AND 10000) OR (kind <> 'Scale' AND target_replicas IS NULL)) AND generation > 0 AND (expected_generation IS NULL OR expected_generation > 0) AND (expected_stop_reference IS NULL OR kind = 'Start')"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.MemberFingerprint).HasColumnName("member_fingerprint").HasMaxLength(64);
             e.Property(x => x.DeploymentId).HasColumnName("deployment_id");
             e.Property(x => x.Generation).HasColumnName("generation");
             e.Property(x => x.Kind).HasColumnName("kind").HasMaxLength(16);

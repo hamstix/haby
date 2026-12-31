@@ -6,6 +6,41 @@ namespace Haby.Persistence.PostgreSql;
 
 internal sealed partial class InternalDurableActions
 {
+    internal static WorkloadComposition RequireReleaseComposition(WorkloadUpdateDocument update,
+        IEnumerable<ProviderInput.Workload> previous, IEnumerable<ProviderInput.Workload> current)
+    {
+        var release = update.Release ?? throw new InvalidDataException("Release inventory unavailable.");
+        var shared = update.Members.Select(item => Subject(item.Component, item.Workload)).ToArray();
+        var added = release.Added.Select(item => Subject(item.Member.Component, item.Member.Workload)).ToArray();
+        var removed = release.Removed.Select(item => Subject(item.Component, item.Workload)).ToArray();
+        try
+        {
+            var result = WorkloadComposition.Compare(previous, shared.Concat(removed), current, shared.Concat(added));
+            if (result.Shared.Length != shared.Length || result.Added.Length != added.Length || result.Removed.Length != removed.Length)
+                throw new InvalidDataException("A release cannot replace a shared subject.");
+            return result;
+        }
+        catch (WorkloadUpdateRefusedException)
+        {
+            throw new InvalidDataException("Release member inventory differs from the accepted transition.");
+        }
+
+        static ProviderInput.Workload Subject(string component, string workload) =>
+            new(ManifestLocalId.Create(component), ManifestLocalId.Create(workload));
+    }
+
+    internal static bool UsesCurrentIdentityAction(WorkloadUpdateDocument update, ProviderInput.Workload subject)
+    {
+        if (update.Release is not { } release) return false;
+        var shared = update.Members.Any(item => item.Component == subject.Component.Value && item.Workload == subject.Id.Value);
+        var addition = release.Addition(subject);
+        if (shared == (addition is not null) || addition is not null &&
+            (addition.PrepareDocuments.Length == 0 || addition.Member.Objects.SingleOrDefault(item =>
+                item.Role == "service-account")?.Action != AdoptionObjectAction.Create))
+            throw new InvalidDataException("Release runtime identity is not an exact declared recipient.");
+        return addition is not null;
+    }
+
     internal async Task<PreparedRuntimeIdentity?> ObserveRetainedIdentityAsync(DurablePlanCommit accepted, ProviderInput.Workload subject,
         CancellationToken token, PublicationFailureTiming? timing = null)
     {
@@ -18,6 +53,7 @@ internal sealed partial class InternalDurableActions
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             if (graph.WorkloadUpdate is null) return null;
             await InternalGenerationAuthority.RequireCurrentStageAsync(db, source, token);
+            if (UsesCurrentIdentityAction(graph.WorkloadUpdate.Document, subject)) return null;
             var managed = await db.ManagedWorkloads.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId && x.Component == subject.Component.Value && x.Workload == subject.Id.Value, token);
             var retained = managed is null ? null : await db.RuntimeIdentityBindings.AsNoTracking().SingleOrDefaultAsync(x => x.ManagedWorkloadId == managed.Id, token);
             if (retained is null)
@@ -71,7 +107,7 @@ internal sealed partial class InternalDurableActions
             var acquisition = inventory.Applied?.Kind != WorkloadAppliedBaselineKind.Workload
                 ? null : PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(await db.ManagedWorkloads.AsNoTracking()
                 .Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token));
-            context = context with { ManagedIdentity = member.ManagedIdentity, RetainedAdoption = acquisition?.RequireMember(subject).Member };
+            context = context with { ManagedIdentity = member.ManagedIdentity, RetainedAdoption = acquisition?.MemberFor(subject) };
             var physical = new CorrectivePhysicalWorkloadFact(new(context.Key.DeploymentId, DeploymentGeneration.Create(intent.Generation), OperationId.Create(intent.OperationId)),
                 member.ManagedIdentity, intent.Marker, intent.Payload, terminal.Output.Payload);
             var physicalContext = context with
@@ -99,8 +135,8 @@ internal sealed partial class InternalDurableActions
             };
         }
         var baseline = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == inventory.BaselineGeneration, token);
-        var facts = await AppliedMemberFacts.ReadAsync(db, baseline, token);
-        var fact = facts.Single(row => row.ManagedWorkloadId == member.ManagedIdentity && row.Role == AppliedMemberFacts.PrimaryRole);
+        var roster = await AppliedMemberFacts.ReadRosterAsync(db, baseline, token, inventory.Release is not null ? source : null);
+        var fact = roster.Facts.Single(row => row.ManagedWorkloadId == member.ManagedIdentity && row.Role == AppliedMemberFacts.PrimaryRole);
         var original = await AppliedMemberFacts.ReadActionAsync(db, fact, token);
         if (fact.FactGeneration != (member.OriginGeneration ?? inventory.BaselineGeneration) || fact.OperationId != member.Operation ||
             fact.AttemptId != member.Attempt || fact.ConfirmationId != member.Observation || original.Intent.Component != subject.Component.Value || original.Intent.LocalId != subject.Id.Value ||
@@ -126,11 +162,23 @@ internal sealed partial class InternalDurableActions
             Update = null,
             ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, baseline, key, original, DurableOperationGraphCodec.Decode(baseline.GraphJson).WorkloadUpdate?.Document, token)
         };
-        var retainedAcquisition = PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(await db.ManagedWorkloads.AsNoTracking()
-            .Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token));
+        if (inventory.Release is not null)
+        {
+            var composition = RequireReleaseComposition(inventory, inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>(),
+                context.Inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>());
+            if (!composition.Shared.Contains(subject)) throw new InvalidDataException("Update is not a shared release member.");
+            if (InternalResourceStage.ProvisionedRelease(context.Inputs, graph))
+            {
+                if (!InternalResourceStage.MatchesProvisionedRelease(inputs, DurableOperationGraphCodec.Decode(baseline.GraphJson),
+                    context.Inputs, graph)) throw new InvalidDataException("Provisioned update differs from the accepted transition.");
+                composition = composition with { ProvisionedTransition = true };
+            }
+            prior = prior with { ReleaseComposition = composition };
+        }
+        var retainedAcquisition = PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(roster.Managed);
         if (retainedAcquisition is { } adopted)
         {
-            var request = adopted.RequireMember(subject).Member;
+            var request = adopted.MemberFor(subject);
             prior = prior with { RetainedAdoption = request };
             context = context with { RetainedAdoption = request };
         }

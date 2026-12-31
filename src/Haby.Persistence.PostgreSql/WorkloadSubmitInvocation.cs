@@ -44,6 +44,20 @@ internal sealed class WorkloadSubmitInvocation(DurablePlanCommit accepted, Deplo
         return bound;
     }
 
+    // Unlike ordinary internal operations, a release cannot rely on the absence
+    // of an active execution. Both dispatch and recovery need its exact owner.
+    internal static async Task RequireReleaseExecutionAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        DurableOperationGraph graph, CancellationToken token)
+    {
+        if (graph.WorkloadUpdate?.Document is not { Release: not null } update) return;
+        if (db.Database.CurrentTransaction is null || DeploymentExecutionScope.Current is not { Id: var execution } ||
+            execution == Guid.Empty || update.Deployment != source.DeploymentId || update.TargetGeneration != source.Generation ||
+            !await PostgreSqlDeploymentExecutionAdmission.AllowsMutationAsync(db, source.DeploymentId, source.Generation, token) ||
+            !await db.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == source.DeploymentId &&
+                row.DesiredGeneration == source.Generation && row.AppliedGeneration == update.BaselineGeneration, token))
+            throw new InvalidDataException("A current release execution is required.");
+    }
+
     internal bool Binds(DurableOperationKey key) => key.DeploymentId == accepted.DeploymentId && key.Generation == accepted.Generation;
 
     internal async Task<bool> HasCurrentAuthorityAsync(ManifestCatalogDbContext db, IProviderConfigurationCodec[] codecs, CancellationToken token)

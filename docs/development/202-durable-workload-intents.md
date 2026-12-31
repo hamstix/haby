@@ -84,8 +84,12 @@ Uncertain. Missing/foreign markers, mismatched projections, absence and unavaila
 APIs do not authorize adoption or recreation. Create has no prior UID; its UID is
 learned only from exact operation/owner/projection evidence under ADR-049's
 administrator trust boundary. Update does not accept caller-asserted prior UIDs.
-Terminal replay validates and returns the original durable receipt without API
-work. A lost completion response does not reopen the action.
+Re-executing a confirmed internal Deployment action validates the saved
+receipt and reads the managed object to verify its UID, ownership and
+projection. The plain Create case makes one named GET. On a match, it returns
+the original receipt without another write or attempt. A different UID under
+the same name is a conflict. Reading catalog history alone does not perform
+that live check. A lost completion response does not reopen the action.
 
 The closed `haby.kubernetes.connection/v1` configuration codec pins explicit
 HTTPS, normalized [Provider TLS policy](261-kubernetes-provider-tls.md), exact

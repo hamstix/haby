@@ -94,6 +94,34 @@ public sealed partial class CliLoopbackTests
         Assert.Equal(["resolve", "inspect", "submit"], registry.Calls);
         Assert.Equal(0, (await Run("submitted", "execute", "orders")).Exit);
         Assert.Equal(["resolve", "inspect", "wait"], registry.Calls);
+        var withdrawing = await Run("withdraw-pending", "execute", "orders");
+        Assert.Equal(1, withdrawing.Exit);
+        Assert.Contains("pending (release-readiness-pending)", withdrawing.Text);
+        Assert.Contains("Planned Workload removals: 1", withdrawing.Text);
+        Assert.DoesNotContain("Completed Workload removals", withdrawing.Text);
+        Assert.Equal(["resolve", "inspect", "submit"], registry.Calls);
+        foreach (var scenario in new[]
+        {
+            "withdraw-pending-changed", "withdraw-pending-missing", "withdraw-pending-foreign", "withdraw-pending-early",
+            "withdraw-pending-checkpoint", "withdraw-pending-unconfirmed", "withdraw-pending-stage", "withdraw-pending-inspection",
+            "withdraw-pending-source", "withdraw-pending-empty", "withdraw-pending-subject", "withdraw-pending-retained",
+            "withdraw-pending-none"
+        })
+        {
+            Assert.Equal(3, (await Run(scenario, "execute", "orders")).Exit);
+            Assert.Equal(["resolve", "inspect", "submit"], registry.Calls);
+        }
+        var last = await Run("withdraw-last", "execute", "orders");
+        Assert.Equal(0, last.Exit);
+        Assert.Equal(["resolve", "inspect", "wait"], registry.Calls);
+        Assert.Contains("Completed Workload removals: 1", last.Text);
+        foreach (var scenario in new[] { "withdraw-dropped", "withdraw-changed", "withdraw-introduced" })
+        {
+            Assert.Equal(3, (await Run(scenario, "execute", "orders")).Exit);
+            Assert.Equal(["resolve", "inspect", "wait"], registry.Calls);
+        }
+        Assert.Equal(3, (await Run("withdraw-submit", "execute", "orders")).Exit);
+        Assert.Equal(["resolve", "inspect", "submit"], registry.Calls);
         Assert.Equal(0, (await Run("applied", "execute", "orders")).Exit);
         Assert.Equal(["resolve", "inspect"], registry.Calls);
         var interrupted = await Run("interrupted", "execute", "orders");
@@ -384,12 +412,25 @@ public sealed partial class CliLoopbackTests
             });
         }
 
+        public override async Task<GenerationReadinessReply> WaitGeneration(GenerationWaitRequest request, ServerCallContext context)
+        {
+            var reply = await base.WaitGeneration(request, context);
+            if (Scenario == "withdraw-last")
+            {
+                reply.Members.Clear();
+                reply.RetainedWorkloads = reply.Total = 0;
+                reply.RemovedWorkloads = 1;
+            }
+            if (Scenario is "withdraw-changed" or "withdraw-introduced") reply.RemovedWorkloads = 2;
+            return reply;
+        }
+
         public override Task<CommitReply> GetGeneration(GenerationRequest request, ServerCallContext context)
         {
             Calls.Add("inspect");
             Assert.Equal(Deployment, request.DeploymentId);
             Assert.Equal(7, request.Generation);
-            var submitted = Scenario is "submitted" or "applied";
+            var submitted = Scenario is "submitted" or "applied" or "withdraw-last" or "withdraw-dropped" or "withdraw-changed" or "withdraw-introduced";
             var progress = SubmittedProgress();
             progress.AppliedGeneration = Scenario == "applied" ? 7 : 6;
             if (Scenario == "stale") progress.DesiredGeneration++;
@@ -400,6 +441,16 @@ public sealed partial class CliLoopbackTests
                 progress.Submission = Scenario switch { "partial" => "partial", "unknown" => "unknown", _ => "notSubmitted" };
                 progress.Members[0].Submission = Scenario == "partial" ? "uncertain" : "notAttempted";
                 if (Scenario is "fresh" or "unknown") progress.ClearResourcesReadyId();
+            }
+            if (Scenario is "withdraw-last" or "withdraw-changed" or "withdraw-dropped" or "withdraw-submit" ||
+                Scenario.StartsWith("withdraw-pending", StringComparison.Ordinal))
+            {
+                progress.RemovedWorkloads = 1;
+                if (Scenario == "withdraw-last")
+                {
+                    progress.Members.Clear();
+                    progress.RetainedWorkloads = progress.Completed = progress.Total = 0;
+                }
             }
             if (Scenario == "false-applied") progress.AppliedGeneration = 7;
             if (Scenario == "wrong-partial") { progress.Submission = "partial"; progress.Completed = 1; }

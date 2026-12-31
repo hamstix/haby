@@ -26,16 +26,21 @@ internal static class ReferenceRetirementAuthority
                 row.Application == old.Application && row.Resource == old.Resource, token)) return null;
 
         var scope = await CompletedRetirementAsync(db, old, applied, token);
-        if (scope is null) return null;
+        return scope is not null && await MatchesOriginalAsync(db, old, target, token) ? scope : null;
+    }
+
+    internal static async Task<bool> MatchesOriginalAsync(ManifestCatalogDbContext db, ResourceManagementRow old,
+        DurablePlanningInputs target, CancellationToken token)
+    {
+        var resource = ManifestLocalId.Create(old.Resource);
         var original = await DirectResourceAdmission.ReadAsync(db, old, token);
         var originalProvider = original.Inputs.Owned.Provider;
         var targetProvider = target.Providers.Resource(resource);
         var originalResource = original.Inputs.Owned.Declaration;
         var targetResource = target.Providers.Declaration.Spec.Resources[resource];
-        if (original.Inputs.Owned.Acquisition != target.Acquisitions.Resource(resource) || originalProvider != targetProvider ||
-            originalResource.Type != targetResource.Type || originalResource.ProviderRef != targetResource.ProviderRef ||
-            originalResource.DeletionPolicy != targetResource.DeletionPolicy || !originalResource.Properties.Equals(targetResource.Properties)) return null;
-        return scope;
+        return original.Inputs.Owned.Acquisition == target.Acquisitions.Resource(resource) && originalProvider == targetProvider &&
+            originalResource.Type == targetResource.Type && originalResource.ProviderRef == targetResource.ProviderRef &&
+            originalResource.DeletionPolicy == targetResource.DeletionPolicy && originalResource.Properties.Equals(targetResource.Properties);
     }
 
     internal static async Task<WorkloadReferenceRetirement?> CompletedRetirementAsync(ManifestCatalogDbContext db,

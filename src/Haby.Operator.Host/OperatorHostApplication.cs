@@ -220,6 +220,8 @@ public static class OperatorHostApplication
             builder.Services.AddSingleton<IInternalActionHandler>(p => new InternalAdoptionTakeoverAction(p.GetRequiredService<ISecretStore>(), role));
         builder.Services.AddSingleton<IInternalActionHandler>(s => new InternalAdoptionTakeoverAction(s.GetRequiredService<ISecretStore>(), "headless"));
         builder.Services.AddSingleton<IInternalActionHandler, InternalReplacementDelete>();
+        // Release withdrawal has a separate selector and never participates in ordinary preparation.
+        builder.Services.AddSingleton<IInternalDeletionHandler>(p => new InternalReleaseDelete(p.GetRequiredService<ISecretStore>()));
         builder.Services.AddSingleton<InternalWorkloadConfiguration>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<PostgreSqlDurableDeploymentPlanner>(), p.GetRequiredService<PostgreSqlConfigurationDocumentStore>(),
@@ -230,7 +232,8 @@ public static class OperatorHostApplication
             p.GetServices<IInternalActionHandler>(),
             p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(), p.GetRequiredService<DurableActionAdmission>(),
             p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
-            configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(), reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>()));
+            configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(), reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>(),
+            deletionRegistrations: p.GetServices<IInternalDeletionHandler>()));
         builder.Services.AddSingleton<InternalRuntimeIdentityPreparation>(p => new(
             p.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<ManifestCatalogDbContext>>(),
             p.GetRequiredService<InternalWorkloadConfiguration>(), p.GetRequiredService<InternalDurableActions>(), InternalRuntimeIdentityAction.Create));

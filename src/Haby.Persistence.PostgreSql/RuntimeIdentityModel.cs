@@ -34,6 +34,7 @@ public sealed partial class ManifestCatalogDbContext
             e.Property(x => x.TargetPayload).HasColumnName("target_payload").HasMaxLength(16384);
             e.Property(x => x.InitialAcquisitionJson).HasColumnName("initial_acquisition_json");
             e.HasIndex(x => new { x.DeploymentId, x.Component, x.Workload }).IsUnique();
+            e.HasAlternateKey(x => new { x.DeploymentId, x.Id });
             e.HasOne<ApplicationDeploymentRow>().WithMany().HasForeignKey(x => x.DeploymentId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<EnvironmentRow>().WithMany().HasForeignKey(x => x.EnvironmentId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<ApplicationRow>().WithMany().HasForeignKey(x => x.ApplicationId).OnDelete(DeleteBehavior.Restrict);

@@ -13,13 +13,14 @@ public sealed partial class ManifestCatalogDbContext
             e.ToTable("runtime_publication_receipts", t => t.HasCheckConstraint("CK_runtime_publication_receipt",
                 "length(request_key) BETWEEN 1 AND 128 AND octet_length(payload) BETWEEN 1 AND 16384"));
             e.HasKey(x => x.RequestKey);
+            e.HasIndex(x => x.BindingId);
             e.HasIndex(x => x.Id).IsUnique();
             e.Property(x => x.RequestKey).HasColumnName("request_key").HasMaxLength(128);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.BindingId).HasColumnName("binding_id");
             e.Property(x => x.RevisionId).HasColumnName("revision_id");
             e.Property(x => x.Payload).HasColumnName("payload");
-            e.HasOne<RuntimeIdentityBindingRow>().WithMany().HasForeignKey(x => x.BindingId).OnDelete(DeleteBehavior.Restrict);
+            // The insert trigger locks the live binding. Retain the receipt after revocation.
             e.HasOne<ConfigurationDocumentRow>().WithMany().HasForeignKey(x => x.RevisionId).OnDelete(DeleteBehavior.Restrict);
         });
         model.Entity<RuntimeConfigurationPermissionRow>(e =>

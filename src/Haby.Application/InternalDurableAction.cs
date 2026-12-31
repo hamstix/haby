@@ -11,6 +11,8 @@ internal sealed record InternalActionContext(DurableOperationKey Key, DurablePla
     WorkloadAdoptionMember? RetainedAdoption = null)
 {
     internal string? PlacementAssignment { get; init; }
+    internal WorkloadComposition? ReleaseComposition { get; init; }
+    internal InternalDeletionPreparation? Deletion { get; init; }
     internal bool ReplacementCandidate { get; init; }
     // Paired with the verified deletion receipt only during historical target reconstruction.
     internal OperationId? ReplacementDeleteOperation { get; init; }
@@ -47,11 +49,31 @@ internal sealed record InternalActionResult(InternalActionOutcome Outcome, strin
 
 /// <summary>Trusted exact registration. Implementations own bounded codecs and semantic evidence.
 /// All methods except Execute/Observe are pure and must never resolve material or perform I/O.</summary>
+internal sealed record OwnedObjectOrigin(string Role, Guid Deployment, Guid Managed, Guid Marker, long Generation,
+    ExactProviderResolution Provider, InternalManagedTarget Target, bool Observed);
+
+// The original context remains bound to its Applied action. Only the enclosing
+// context identifies the newly authorized deletion command.
+internal sealed record InternalDeletionPreparation(WorkloadDeletion Step, InternalActionContext Original,
+    WorkloadUpdateObject[] Active, string[] Predecessors);
+
+internal enum WorkloadDeletionStage { Route, Network, Controller, RuntimeIdentity }
+
+internal interface IInternalDeletionHandler : IInternalActionHandler
+{
+    WorkloadDeletionStage? DeletionStage(WorkloadDeletion deletion);
+    int VacancyCalls(WorkloadDeletion final, RecipientObservationOptions options);
+    // Revalidate the exact historical receipt without reconstructing a live, deleted member.
+    bool ValidateDeletion(WorkloadDeletion deletion, DurableOperationKey key, Guid marker, string intent, string receipt, bool observed);
+}
+
 internal interface IInternalActionHandler
 {
     InternalActionContract Contract { get; }
     bool ObservationRecovery { get; }
     InternalManagedTarget? ManagedTarget(InternalActionContext context) => null;
+    WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+        throw new InvalidDataException("Owned object review unavailable.");
     bool RequiresPreparedConfiguration => false;
     bool EstablishesIdentity => false;
     bool RequiresInstallationIdentity => EstablishesIdentity || RequiresRuntimePublication;

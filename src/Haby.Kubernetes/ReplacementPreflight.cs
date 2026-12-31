@@ -126,16 +126,8 @@ internal static class ReplacementPreflight
     internal static async Task<string> VerifyAccessAsync(k8s.Kubernetes client, KubernetesAdoptionProof proof, CancellationToken token)
     {
         var scope = proof.Namespace;
-        var user = (await client.AuthenticationV1.CreateSelfSubjectReviewAsync(new V1SelfSubjectReview(), cancellationToken: token)).Status?.UserInfo;
-        if (string.IsNullOrWhiteSpace(user?.Username) || user.Username == "system:anonymous" ||
-            user.Groups?.Contains("system:unauthenticated") == true)
-            throw new InvalidDataException("Authenticated Provider access required.");
-        var uid = await NamespaceUidAsync(client, scope, null, token);
         var name = proof.Objects.Single(o => o.Role == "deployment").Name;
-        var scaling = await client.AutoscalingV2.ListNamespacedHorizontalPodAutoscalerAsync(scope,
-            limit: NamedServiceExclusivity.MaximumObjects, cancellationToken: token);
-        if (!DeploymentMaintenance.HasNoAutoscaler(scaling, scope, name, NamedServiceExclusivity.MaximumObjects))
-            throw new InvalidDataException("Autoscaler conflict or incomplete list.");
+        var uid = await RequireProviderAsync(client, scope, name, token);
         await Require("delete", "apps", "deployments", name);
         await Require("create", "apps", "deployments", "");
         foreach (var item in proof.Objects.Where(item => item.Role != "deployment"))
@@ -152,22 +144,40 @@ internal static class ReplacementPreflight
         }
         return uid;
 
-        async Task Require(string verb, string group, string resource, string target)
-        {
-            var review = await client.AuthorizationV1.CreateSelfSubjectAccessReviewAsync(new V1SelfSubjectAccessReview
-            {
-                Spec = new V1SelfSubjectAccessReviewSpec
-                {
-                    ResourceAttributes = new V1ResourceAttributes
-                    { Verb = verb, Group = group, Resource = resource, NamespaceProperty = scope, Name = target }
-                }
-            }, cancellationToken: token);
-            if (review.Status?.Allowed != true || review.Status.Denied == true || !string.IsNullOrEmpty(review.Status.EvaluationError))
-                throw new InvalidDataException("Replacement capability denied.");
-        }
+        Task Require(string verb, string group, string resource, string target) =>
+            RequireAccessAsync(client, scope, verb, group, resource, target, token);
     }
 
-    private static async Task<string> NamespaceUidAsync(k8s.Kubernetes client, string scope, IReadinessReadAdmission? admission, CancellationToken token)
+    internal static async Task<string> RequireProviderAsync(k8s.Kubernetes client, string scope, string name, CancellationToken token)
+    {
+        var user = (await client.AuthenticationV1.CreateSelfSubjectReviewAsync(new V1SelfSubjectReview(), cancellationToken: token)).Status?.UserInfo;
+        if (string.IsNullOrWhiteSpace(user?.Username) || user.Username == "system:anonymous" ||
+            user.Groups?.Contains("system:unauthenticated") == true)
+            throw new InvalidDataException("Authenticated Provider access required.");
+        var uid = await NamespaceUidAsync(client, scope, null, token);
+        var scaling = await client.AutoscalingV2.ListNamespacedHorizontalPodAutoscalerAsync(scope,
+            limit: NamedServiceExclusivity.MaximumObjects, cancellationToken: token);
+        if (!DeploymentMaintenance.HasNoAutoscaler(scaling, scope, name, NamedServiceExclusivity.MaximumObjects))
+            throw new InvalidDataException("Autoscaler conflict or incomplete list.");
+        return uid;
+    }
+
+    internal static async Task RequireAccessAsync(k8s.Kubernetes client, string scope, string verb, string group,
+        string resource, string target, CancellationToken token)
+    {
+        var review = await client.AuthorizationV1.CreateSelfSubjectAccessReviewAsync(new V1SelfSubjectAccessReview
+        {
+            Spec = new V1SelfSubjectAccessReviewSpec
+            {
+                ResourceAttributes = new V1ResourceAttributes
+                { Verb = verb, Group = group, Resource = resource, NamespaceProperty = scope, Name = target }
+            }
+        }, cancellationToken: token);
+        if (review.Status?.Allowed != true || review.Status.Denied == true || !string.IsNullOrEmpty(review.Status.EvaluationError))
+            throw new InvalidDataException("Provider capability denied.");
+    }
+
+    internal static async Task<string> NamespaceUidAsync(k8s.Kubernetes client, string scope, IReadinessReadAdmission? admission, CancellationToken token)
     {
         var ns = await KubernetesAdoptionObjects.ReadDependencyAsync(ct => client.CoreV1.ReadNamespaceAsync(scope, cancellationToken: ct), admission, token);
         if (ns.Metadata?.Name != scope || ns.Metadata.DeletionTimestamp is not null || ns.Status?.Phase != "Active" ||
