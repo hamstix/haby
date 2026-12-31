@@ -14,14 +14,18 @@ internal sealed partial class InternalDurableActions(
     IDbContextFactory<ManifestCatalogDbContext> contexts, IEnumerable<IInternalActionHandler> registrations,
     IEnumerable<IProviderConfigurationCodec> codecs, IEnumerable<IExternalOperationOutputContract> resourceOutputs,
     DurableActionAdmission resourceAdmission, DurableOperationSerialization serialization, TimeProvider clock,
-    Action<InternalActionFault>? fault = null, InternalWorkloadConfiguration? configurationPreparation = null, Action<UpdateCompletionDiagnostic>? updateDiagnostic = null, IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null)
+    Action<InternalActionFault>? fault = null, InternalWorkloadConfiguration? configurationPreparation = null, Action<UpdateCompletionDiagnostic>? updateDiagnostic = null, IEnumerable<IDurableResourceReuseVerifier>? reuseVerifiers = null,
+    IEnumerable<IInternalDeletionHandler>? deletionRegistrations = null)
 {
     private readonly IInternalActionHandler[] handlers = ValidateRegistrations(registrations);
+    private readonly IInternalDeletionHandler[] deletionHandlers = ValidateRegistrations(deletionRegistrations ?? [], deletion: true)
+        .Cast<IInternalDeletionHandler>().ToArray();
     private readonly IProviderConfigurationCodec[] typedCodecs = codecs.ToArray();
-    private static IInternalActionHandler[] ValidateRegistrations(IEnumerable<IInternalActionHandler> values)
+    private static IInternalActionHandler[] ValidateRegistrations(IEnumerable<IInternalActionHandler> values, bool deletion = false)
     {
         var result = values.ToArray();
-        if (result.Any(x => x.Contract is null || new[] { x.Contract.Subject, x.Contract.ProviderKind, x.Contract.Configuration,
+        if (result.Any(x => (x is IInternalDeletionHandler) != deletion || deletion && !x.ObservationRecovery ||
+            x.Contract is null || new[] { x.Contract.Subject, x.Contract.ProviderKind, x.Contract.Configuration,
             x.Contract.Implementation, x.Contract.Action, x.Contract.InputFormat, x.Contract.OutputContract }.Any(s => string.IsNullOrWhiteSpace(s) || s.Length > 128)) ||
             result.GroupBy(x => x.Contract).Any(x => x.Count() != 1)) throw new InvalidOperationException("Ambiguous internal action registration.");
         return result;
@@ -98,6 +102,12 @@ internal sealed partial class InternalDurableActions(
         CancellationToken token, WorkloadSubmitInvocation? submission = null, string actionMember = "")
     {
         var deployment = generation.DeploymentId;
+        if (actionMember.StartsWith("retire:", StringComparison.Ordinal))
+            throw new InvalidDataException("Only ordered withdrawal can prepare a release deletion.");
+        var acceptedGraph = submission?.Graph ?? DurableOperationGraphCodec.Decode(generation.GraphJson);
+        var release = acceptedGraph.WorkloadUpdate?.Document.Release;
+        if (release is not null && submission is null)
+            throw new InvalidDataException("Release actions require the accepted Workload submission.");
         var old = await db.ActionIntents.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == key.Generation.Value && x.RequestId == request, token);
         if (old is not null)
         {
@@ -105,7 +115,6 @@ internal sealed partial class InternalDurableActions(
                 throw new InvalidDataException("Conflicting immutable action request.");
             return new(old, null, null, null);
         }
-        var acceptedGraph = submission?.Graph ?? DurableOperationGraphCodec.Decode(generation.GraphJson);
         if (submission is null && acceptedGraph.Acquisitions.WorkloadAdoption is { RequiresReplacement: true })
             throw new InvalidDataException("Replacement actions require the accepted submission.");
         var targetActions = handlers.Where(h => h is IInternalReadinessHandler).Select(h => h.Contract.Action).ToArray();
@@ -119,20 +128,37 @@ internal sealed partial class InternalDurableActions(
         var marker = Guid.CreateVersion7(); var managed = Guid.CreateVersion7();
         var exact = await ContextAsync(db, generation, key, subject, action, marker, managed, token, submission: submission, actionMember: actionMember);
         await RequireCurrentRuntimeAsync(db, exact.Context, token);
+        ManagedWorkloadRow? stable = null;
         if (subject is ProviderInput.Workload workload)
         {
             if (exact.Handler.RequiresPreparedConfiguration && exact.Configuration is null) await RequireConfigurationAsync(db, generation, token);
             // Never attach a superseded per-intent identity, even when initialization was bypassed.
-            var stable = await ManagedAsync(db, generation, workload, exact.Context, exact.Handler, true, token);
+            stable = await ManagedAsync(db, generation, workload, exact.Context, exact.Handler, true, token);
             managed = stable.Id;
             var installation = await InstallationAsync(db, token);
             exact = (exact.Context with { ManagedIdentity = managed, InstallationId = installation }, exact.Handler, exact.Configuration);
         }
         if (exact.Context.CompanionUpdate is not null) await RequireCurrentCompanionOriginAsync(db, generation, exact.Context, token);
         var payload = exact.Handler.Prepare(exact.Context);
-        if (payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(payload) > 1_048_576 || !exact.Handler.Validate(exact.Context, payload)) throw new InvalidDataException("Action intent refused.");
-        var contract = exact.Handler.Contract;
-        var at = Now();
+        var (intent, operation) = ActionRows(generation, proof, key, subject, request, actor, actionMember, marker, managed,
+            exact.Context, exact.Handler, payload, Now());
+        if (subject is ProviderInput.Workload added && release?.Addition(added) is { } addition)
+        {
+            var frozen = submission!.Inputs.Providers.Entries[added].Placement ?? throw new InvalidDataException("Addition placement unavailable.");
+            RequireAdditionAdmission(generation, proof.Id, addition, added, InternalPlacementInput.Decode(frozen).Id, stable!, intent, operation);
+        }
+        db.DurableOperations.Add(operation);
+        db.ActionIntents.Add(intent);
+        return new(intent, operation, exact.Context, exact.Handler);
+    }
+
+    private static (DurableActionIntentRow Intent, DurableOperationRow Operation) ActionRows(DeploymentGenerationRow generation,
+        ResourcesReadyCheckpoint proof, DurableOperationKey key, ProviderInput subject, string request, string? actor, string actionMember,
+        Guid marker, Guid managed, InternalActionContext context, IInternalActionHandler handler, string payload, DateTimeOffset at)
+    {
+        var deployment = generation.DeploymentId;
+        if (payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(payload) > 1_048_576 || !handler.Validate(context, payload)) throw new InvalidDataException("Action intent refused.");
+        var contract = handler.Contract;
         var operation = new DurableOperationRow
         {
             DeploymentId = deployment,
@@ -161,19 +187,17 @@ internal sealed partial class InternalDurableActions(
             ActionMember = actionMember,
             InputFormat = contract.InputFormat,
             OutputContract = contract.OutputContract,
-            ProviderId = Guid.Parse(exact.Context.Provider.Instance.ToString()),
-            ConfigurationRevision = exact.Context.Provider.Configuration.Value,
+            ProviderId = Guid.Parse(context.Provider.Instance.ToString()),
+            ConfigurationRevision = context.Provider.Configuration.Value,
             Payload = payload,
-            ObservationRecovery = exact.Handler.ObservationRecovery,
+            ObservationRecovery = handler.ObservationRecovery,
             CheckpointId = proof.Id,
             InputFingerprint = generation.Fingerprint,
-            PlacementId = exact.Context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : null,
+            PlacementId = context.Provider.Placement is { } placement ? InternalPlacementInput.Decode(placement).Id : null,
             CreatedAt = at,
             Actor = actor
         };
-        db.DurableOperations.Add(operation);
-        db.ActionIntents.Add(intent);
-        return new(intent, operation, exact.Context, exact.Handler);
+        return (intent, operation);
     }
 
     internal ValueTask<InternalActionResult> ExecuteAsync(DurableOperationKey key, CancellationToken token) =>

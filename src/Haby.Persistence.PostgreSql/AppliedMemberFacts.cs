@@ -4,12 +4,34 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
 
-internal static class AppliedMemberFacts
+internal static partial class AppliedMemberFacts
 {
     internal const string PrimaryRole = "primary-action";
     private sealed record ObjectReference(Guid Managed, string Role, long Generation, string Operation, string Contract, int Format, string Payload);
 
-    internal static async Task<int> PublishAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, long? priorApplied, IReadOnlyList<RolloutOrigin> submitted, CancellationToken token)
+    internal static void RequireReleaseRoster(WorkloadUpdateDocument update, Guid[] prior, Guid[] pending,
+        (Guid Managed, string Component, string Workload)[] current)
+    {
+        var release = update.Release ?? throw Invalid();
+        var retained = update.Members.Select(item => item.ManagedIdentity).ToHashSet();
+        var expected = retained.Concat(release.Removed.Select(item => item.ManagedIdentity)).ToHashSet();
+        if (expected.Contains(Guid.Empty) || expected.Count != update.Members.Length + release.Removed.Length ||
+            prior.Length != expected.Count || !expected.SetEquals(prior) ||
+            pending.Length != release.Added.Length || pending.Contains(Guid.Empty) || pending.Any(expected.Contains) ||
+            pending.Distinct().Count() != pending.Length || current.Length != retained.Count + pending.Length ||
+            current.Select(row => row.Managed).Distinct().Count() != current.Length ||
+            !current.Select(row => (row.Component, row.Workload)).ToHashSet().SetEquals(
+                update.Members.Select(item => (item.Component, item.Workload)).Concat(
+                    release.Added.Select(item => (item.Member.Component, item.Member.Workload)))) ||
+            update.Members.Any(item => !current.Contains((item.ManagedIdentity, item.Component, item.Workload))) ||
+            !pending.ToHashSet().SetEquals(current.Where(row => !retained.Contains(row.Managed)).Select(row => row.Managed)))
+            throw Invalid();
+
+        static InvalidDataException Invalid() => new("Release result differs from the accepted membership.");
+    }
+
+    internal static async Task<int> PublishAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, long? priorApplied, IReadOnlyList<RolloutOrigin> submitted, CancellationToken token,
+        InternalDurableActions.WithdrawalBoundary? withdrawal = null, Guid? resourceCheckpoint = null)
     {
         if (db.Database.CurrentTransaction is null) throw new InvalidDataException("Applied membership requires the completion transaction.");
         var owned = await db.OwnedObjects.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).Take(1025).ToArrayAsync(token);
@@ -31,6 +53,10 @@ internal static class AppliedMemberFacts
             !subjects.SetEquals(managed.Select(row => (row.Component, row.Workload))) || managed.Any(row => row.EnvironmentId != source.EnvironmentRecordId || row.ApplicationId != source.ApplicationRecordId) ||
             objects.Keys.Any(key => key.Role == PrimaryRole) || submitted.Select(origin => origin.Managed).Distinct().Count() != submitted.Count)
             throw new InvalidDataException("Applied member roster differs from the accepted target.");
+        var transition = graph.WorkloadUpdate?.Document;
+        if ((transition?.Release is { Removed.Length: > 0 }) != (withdrawal is not null) ||
+            transition?.Release is not null && (priorApplied is null || priorApplied != transition.BaselineGeneration))
+            throw new InvalidDataException("Release requires its exact prior roster.");
         AppliedMemberFactRow[] previous = [];
         if (priorApplied is { } baseline)
         {
@@ -48,7 +74,15 @@ internal static class AppliedMemberFacts
             {
                 var prior = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == baseline, token);
                 if (!prior.InternalEffects) throw new InvalidDataException("Prior Workload completion required.");
-                previous = await ReadAsync(db, prior, token);
+                if (transition?.Release is not null)
+                {
+                    if (withdrawal is not null) _ = withdrawal.Require(db, source);
+                    var roster = withdrawal?.Prior ?? await ReadRosterAsync(db, prior, token, source);
+                    RequireReleaseRoster(transition, roster.Managed.Select(row => row.Id).ToArray(), roster.PendingIds,
+                        managed.Select(row => (row.Id, row.Component, row.Workload)).ToArray());
+                    previous = roster.Facts;
+                }
+                else previous = await ReadAsync(db, prior, token);
             }
         }
         var submittedByManaged = submitted.ToDictionary(origin => origin.Managed);
@@ -63,7 +97,6 @@ internal static class AppliedMemberFacts
             return (Member: member, Current: current, Retained: retained, Key: key);
         }).ToArray();
         var keys = primary.Select(item => item.Key).Concat(objects.Values.Select(obj => (obj.Generation, obj.Operation))).Distinct().ToArray();
-        var transition = graph.WorkloadUpdate?.Document;
         var changedMembers = transition?.Members.ToDictionary(member => member.ManagedIdentity);
         var terminalActions = await ReadSelectedActionsAsync(db, source.DeploymentId, keys, token);
         foreach (var item in primary)
@@ -86,7 +119,8 @@ internal static class AppliedMemberFacts
             }
             objects.Add((member.Id, PrimaryRole), new(member.Id, PrimaryRole, action.Intent.Generation, action.Intent.OperationId, action.Output.Contract, 0, action.Output.Payload));
         }
-        if (!managed.Select(row => row.Id).ToHashSet().SetEquals(objects.Keys.Select(key => key.ManagedWorkloadId)) || objects.Count is < 1 or > 1536)
+        if (!managed.Select(row => row.Id).ToHashSet().SetEquals(objects.Keys.Select(key => key.ManagedWorkloadId)) || objects.Count > 1536 ||
+            objects.Count == 0 && !WorkloadUpdateDocument.EmptyAfterWithdrawal(transition))
             throw new InvalidDataException("Applied member roster differs from the accepted target.");
         var facts = new List<AppliedMemberFactRow>();
         var retainedObjects = graph.HasIncompleteSupersession ? transition!.RetainedObjects.ToDictionary(item => (item.ManagedIdentity, item.Role)) : null;
@@ -128,7 +162,8 @@ internal static class AppliedMemberFacts
                 var change = changedMembers?.GetValueOrDefault(obj.Managed)?.CompanionUpdates
                     ?.SingleOrDefault(item => "adopted-" + item.Member == obj.Role);
                 retired = change?.Transition == WorkloadCompanionTransition.Retire;
-                if (transition is not null && obj.Role.StartsWith("adopted-", StringComparison.Ordinal) && change is null)
+                if (transition is not null && obj.Role.StartsWith("adopted-", StringComparison.Ordinal) && change is null &&
+                    !IsIntroducedCompanion(transition, managed, obj.Managed, obj.Role))
                     throw new InvalidDataException("Applied companion transition is unavailable.");
             }
             var action = terminalActions[(obj.Generation, obj.Operation)];
@@ -148,6 +183,11 @@ internal static class AppliedMemberFacts
                 ObjectFormat = obj.Format
             });
         }
+        if (transition?.Release is { Added.Length: > 0 } release)
+            InternalDurableActions.RequireIntroducedOrigins(source, managed, facts, release.Added,
+                facts.ToDictionary(item => (item.ManagedWorkloadId, item.Role),
+                    item => terminalActions[(item.FactGeneration, item.OperationId)]),
+                resourceCheckpoint ?? throw new InvalidDataException("Release Resource checkpoint missing."));
         db.AppliedMemberFacts.AddRange(facts);
         // The anchor FK is deferred. Close the roster by adding the completion checkpoint
         // only after these exact references have been written in this transaction.
@@ -155,18 +195,39 @@ internal static class AppliedMemberFacts
         return facts.Count;
     }
 
-    internal sealed record AppliedRoster(GenerationStageCheckpointRow Anchor, AppliedMemberFactRow[] Facts, ManagedWorkloadRow[] Managed);
+    private static bool IsIntroducedCompanion(WorkloadUpdateDocument update, ManagedWorkloadRow[] rows, Guid managed, string role)
+    {
+        var row = rows.Single(item => item.Id == managed);
+        return update.Release?.Added.Any(item => item.Member.Component == row.Component && item.Member.Workload == row.Workload &&
+            item.Member.Objects.Any(obj => obj.Role == role[8..])) == true;
+    }
+
+    internal sealed record AppliedRoster(GenerationStageCheckpointRow Anchor, AppliedMemberFactRow[] Facts, ManagedWorkloadRow[] Managed)
+    {
+        internal Guid[] PendingIds { get; init; } = [];
+    }
 
     internal static async Task<AppliedMemberFactRow[]> ReadAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token) =>
         (await ReadRosterAsync(db, source, token)).Facts;
 
-    internal static async Task<AppliedRoster> ReadRosterAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    internal static async Task<AppliedRoster> ReadRosterAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token,
+        DeploymentGenerationRow? pendingRelease = null)
     {
         var anchor = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row => row.DeploymentId == source.DeploymentId && row.Generation == source.Generation && row.Stage == InitialRetirementCompletion.Stage, token)
             ?? throw new InvalidDataException("Applied completion anchor unavailable.");
         var facts = await db.AppliedMemberFacts.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId && row.Generation == source.Generation).Take(1537).ToArrayAsync(token);
-        var managed = await db.ManagedWorkloads.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token);
-        return ReadRoster(source, source.Inputs(), anchor, facts, managed);
+        var managed = await db.ManagedWorkloads.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).Take(1025).ToArrayAsync(token);
+        var inputs = source.Inputs();
+        if (pendingRelease is null && managed.Length <= inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().Count())
+            return ReadRoster(source, inputs, anchor, facts, managed);
+        if (db.Database.CurrentTransaction is null)
+            return await InternalGenerationAuthority.WithReleaseSnapshotAsync(db, () =>
+                ReadRosterAsync(db, source, token, pendingRelease), token);
+        var prior = await SelectPriorAsync(db, source, anchor, facts, managed, pendingRelease, token);
+        return ReadRoster(source, inputs, anchor, facts, prior) with
+        {
+            PendingIds = managed.Select(row => row.Id).Except(prior.Select(row => row.Id)).ToArray()
+        };
     }
 
     internal static AppliedRoster ReadRoster(DeploymentGenerationRow source, DurablePlanningInputs inputs, GenerationStageCheckpointRow anchor,
@@ -176,7 +237,8 @@ internal static class AppliedMemberFacts
         if (anchor.DeploymentId != source.DeploymentId || anchor.Generation != source.Generation || anchor.Stage != InitialRetirementCompletion.Stage ||
             facts.Any(row => row.DeploymentId != source.DeploymentId || row.Generation != source.Generation) ||
             managed.Any(row => row.DeploymentId != source.DeploymentId) || anchor.FormatVersion != 2 || anchor.InputFingerprint != source.Fingerprint || anchor.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(anchor.EvidenceJson) ||
-            anchor.AppliedMemberCount != facts.Length || facts.Length is < 1 or > 1536 || managed.Length != subjects.Length ||
+            anchor.AppliedMemberCount != facts.Length || facts.Length > 1536 || managed.Length != subjects.Length ||
+            facts.Length == 0 && !WorkloadUpdateDocument.EmptyAfterWithdrawal(DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document) ||
             managed.Any(row => row.EnvironmentId != source.EnvironmentRecordId || row.ApplicationId != source.ApplicationRecordId ||
                 !subjects.Any(subject => subject.Component.Value == row.Component && subject.Id.Value == row.Workload)) ||
             !managed.Select(row => row.Id).ToHashSet().SetEquals(facts.Where(fact => fact.Role == PrimaryRole).Select(fact => fact.ManagedWorkloadId)) ||

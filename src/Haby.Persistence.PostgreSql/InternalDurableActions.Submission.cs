@@ -34,7 +34,10 @@ internal sealed partial class InternalDurableActions
             var selected = SubmissionDeploymentHandler(graph, pair.Key, deploymentAction, Matches);
             if (pair.Value.Count > 0 || graph.WorkloadUpdate?.Document.Members.Any(item =>
                     item.RetainsDelivery && item.Component == pair.Key.Component.Value && item.Workload == pair.Key.Id.Value) == true)
-                _ = IdentitySubmissionHandler(identityAction, Matches);
+            {
+                var identity = IdentitySubmissionHandler(identityAction, Matches);
+                graph.WorkloadUpdate?.Document.Release?.Addition(pair.Key)?.RequireHandler("service-account", identity);
+            }
             if (graph.WorkloadUpdate is not null && selected is not IInternalRecipientObserver)
                 throw new InvalidDataException("Exact submission support unavailable.");
         }
@@ -47,7 +50,7 @@ internal sealed partial class InternalDurableActions
     {
         var document = graph.WorkloadUpdate!.Document;
         var starts = new Dictionary<Guid, int>();
-        await RequireMaintenanceBaselinesAsync(db, source.DeploymentId, document.BaselineGeneration, document.Members, token, starts);
+        await RequireMaintenanceBaselinesAsync(db, source.DeploymentId, document.BaselineGeneration, document.Members, token, starts, document.Release);
         if (starts.Count == 0) return;
         var inputs = source.Inputs();
         foreach (var member in document.Members)
@@ -75,12 +78,25 @@ internal sealed partial class InternalDurableActions
         var inputs = source.Inputs();
         var key = await SubmissionProviderAsync(db, inputs.Providers.Entries[subject], token);
         var contract = inputs.Providers.Declaration.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
-        return IdentitySubmissionHandler(initialAction, h => MatchesSubmission(h, contract, key)).Contract.Action;
+        var identity = IdentitySubmissionHandler(initialAction, h => MatchesSubmission(h, contract, key));
+        DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Release?.Addition(subject)?
+            .RequireHandler("service-account", identity);
+        return identity.Contract.Action;
     }
 
     private IInternalActionHandler SubmissionDeploymentHandler(DurableOperationGraph graph, ProviderInput.Workload subject,
         string initialAction, Func<IInternalActionHandler, bool> matches)
     {
+        var addition = graph.WorkloadUpdate?.Document.Release?.Addition(subject);
+        if (addition is not null)
+        {
+            var dependencies = new WorkloadAdoptionIntent([addition.Member]).RequiresDependencies;
+            var registered = handlers.Where(h => matches(h) && h is IInternalReadinessHandler && !h.UpdatesObject &&
+                (dependencies ? h.AdoptionEffectRole == "target" : h.AdoptionEffectRole is null && h.Contract.Action == initialAction)).ToArray();
+            if (registered is not [var initialHandler]) throw new InvalidDataException("Release deployment unavailable or ambiguous.");
+            addition.RequireHandler("deployment", initialHandler);
+            return initialHandler;
+        }
         var updating = graph.IncompleteSupersession is not null
             ? graph.WorkloadUpdate!.Document.Members.Any(member => member.Component == subject.Component.Value && member.Workload == subject.Id.Value)
             : graph.WorkloadUpdate is not null;
@@ -111,7 +127,9 @@ internal sealed partial class InternalDurableActions
         var inputs = frozenInputs ?? source.Inputs();
         var key = await SubmissionProviderAsync(db, inputs.Providers.Entries[subject], token);
         var contract = inputs.Configuration!.Manifest.Spec.Components[subject.Component].Workloads[subject.Id].Type.Value;
-        return WorkloadAdoptionAction.Require(handlers.Where(h => !h.UpdatesObject && MatchesSubmission(h, contract, key)), role);
+        var handler = WorkloadAdoptionAction.Require(handlers.Where(h => !h.UpdatesObject && MatchesSubmission(h, contract, key)), role);
+        DurableOperationGraphCodec.Decode(source.GraphJson).WorkloadUpdate?.Document.Release?.Addition(subject)?.RequireHandler(role, handler);
+        return handler;
     }
 
     internal async Task CaptureRetainedSubmissionAsync(WorkloadSubmitInvocation submission, CancellationToken token)
@@ -209,6 +227,7 @@ internal sealed partial class InternalDurableActions
         }
         var evidence = await db.ActionIntents.AsNoTracking().AnyAsync(x => x.DeploymentId == source.DeploymentId && x.Generation == source.Generation, token) || rows.Length > 0;
         return new(source.DeploymentId.ToString(), source.Generation, owner.DesiredGeneration, owner.AppliedGeneration,
-            set.Checkpoint is not null ? "submitted" : evidence ? "partial" : "notSubmitted", resources?.Id, set.Checkpoint, members, set.RetainedWorkloads);
+            set.Checkpoint is not null ? "submitted" : evidence ? "partial" : "notSubmitted", resources?.Id, set.Checkpoint, members, set.RetainedWorkloads)
+        { RemovedWorkloads = set.RemovedWorkloads };
     }
 }

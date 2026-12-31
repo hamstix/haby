@@ -11,6 +11,62 @@ namespace Haby.Kubernetes.Tests;
 
 public sealed class NamedNetworkObjectTests
 {
+    [Fact]
+    public async Task Release_vacancy_requires_a_named_not_found_in_the_same_authenticated_namespace()
+    {
+        foreach (var (kind, group, resource) in new[]
+        {
+            ("Service", "", "services"), ("ServiceAccount", "", "serviceaccounts"),
+            ("Deployment", "apps", "deployments"), ("Ingress", "networking.k8s.io", "ingresses")
+        })
+            foreach (var scenario in new[] { "gone", "missing-details", "foreign", "scope", "second-scope", "null", "recreated", "denied" })
+            {
+                var target = new WorkloadObjectTarget("test", kind, "worker", "old-uid");
+                var ns = 0;
+                var reads = 0;
+                var api = new KernelTests.FakeApi((request, _) =>
+                {
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    var path = request.RequestUri!.AbsolutePath;
+                    if (path == "/api/v1/namespaces/test")
+                    {
+                        ns++;
+                        return KernelTests.Reply(200, new JsonObject
+                        {
+                            ["metadata"] = new JsonObject
+                            {
+                                ["name"] = "test",
+                                ["uid"] = scenario == "scope" || scenario == "second-scope" && ns == 2 ? "other" : "scope-id"
+                            },
+                            ["status"] = new JsonObject { ["phase"] = "Active" }
+                        });
+                    }
+                    Assert.Equal((group.Length == 0 ? "/api/v1" : $"/apis/{group}/v1") + "/namespaces/test/" + resource + "/worker", path);
+                    reads++;
+                    if (scenario == "denied") return KernelTests.Reply(403);
+                    if (scenario == "null") return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("null", System.Text.Encoding.UTF8, "application/json") };
+                    if (scenario == "recreated") return KernelTests.Reply(200, new JsonObject
+                    { ["metadata"] = new JsonObject { ["uid"] = "other" } });
+                    var details = new JsonObject { ["name"] = scenario == "foreign" ? "other" : "worker", ["kind"] = resource };
+                    if (group.Length > 0) details["group"] = group;
+                    return KernelTests.Reply(404, new JsonObject
+                    {
+                        ["apiVersion"] = "v1",
+                        ["kind"] = "Status",
+                        ["status"] = "Failure",
+                        ["reason"] = "NotFound",
+                        ["code"] = 404,
+                        ["details"] = scenario == "missing-details" ? null : details
+                    });
+                });
+                using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+                Assert.Equal(scenario == "gone", await RemovalVacancy.ObservedAsync(client, target, "scope-id", default));
+                Assert.Equal(scenario == "scope" ? 0 : 1, reads);
+                if (scenario == "gone") Assert.Equal(2, ns);
+            }
+    }
+
     private static JsonObject Installed() => JsonNode.Parse("""
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"installed-api","namespace":"test","uid":"deployment-one","resourceVersion":"1"},
          "spec":{"selector":{"matchLabels":{"app":"installed"}},"template":{"metadata":{"labels":{"app":"installed"}},
@@ -395,7 +451,138 @@ public sealed class NamedNetworkObjectTests
                 else await Assert.ThrowsAsync<InvalidDataException>(Check);
                 Assert.All(api.Methods, method => Assert.Equal("GET", method));
             }
+            foreach (var fault in new[] { "current", "finalizer", "kind", "version", "rv", "missing-meta", "managed", "owner" })
+            {
+                var observed = primary.DeepClone().AsObject();
+                switch (fault)
+                {
+                    case "finalizer": observed["metadata"]!["finalizers"] = new JsonArray("peer/finalizer"); break;
+                    case "kind": observed["kind"] = "EndpointSlice"; break;
+                    case "version": observed["apiVersion"] = "v2"; break;
+                    case "rv": observed["metadata"]!["resourceVersion"] = ""; break;
+                    case "missing-meta": observed.Remove("metadata"); break;
+                    case "managed": observed["metadata"]!["labels"]![DeploymentIntents.ManagedKey] = "peer"; break;
+                    case "owner": observed["metadata"]!["ownerReferences"] = new JsonArray(new JsonObject()); break;
+                }
+                var api = new KernelTests.FakeApi((request, _) => AdoptionPlanningTests.Inventory(request, currentDeployment, live, primary)
+                    ?? KernelTests.Reply(200, request.RequestUri!.Segments.Last() switch
+                    {
+                        "installed-api-primary" => observed,
+                        "installed-api-discovery" => live,
+                        _ => currentDeployment
+                    }));
+                using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+                Task CheckRemoval() => KubernetesAdoptionObjects.ConfirmRemovalDependenciesAsync(client, active,
+                    receipt, active.ConfirmedFact!.CurrentCompanions!, default);
+                if (fault == "current") await CheckRemoval();
+                else await Assert.ThrowsAsync<InvalidDataException>(CheckRemoval);
+                Assert.All(api.Methods, method => Assert.Equal("GET", method));
+            }
+            foreach (var scenario in new[] { "current", "reappeared", "wrong-uid", "undeclared", "drift" })
+            {
+                var old = new WorkloadObjectTarget("test", "Service", "installed-api-discovery",
+                    scenario == "wrong-uid" ? "other" : "discovery-uid");
+                var next = new WorkloadObjectTarget("test", "Service", "installed-api-primary", "primary-uid");
+                var remaining = primary.DeepClone().AsObject();
+                if (scenario == "drift") remaining["metadata"]!["uid"] = "other";
+                var api = new KernelTests.FakeApi((request, _) =>
+                {
+                    if (request.Method == HttpMethod.Delete)
+                    {
+                        Assert.Equal("/api/v1/namespaces/test/services/installed-api-primary", request.RequestUri!.AbsolutePath);
+                        return KernelTests.Reply(409, new JsonObject());
+                    }
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    var path = request.RequestUri!.AbsolutePath;
+                    if (path == "/api/v1/namespaces/test") return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["name"] = "test", ["uid"] = "scope-id" },
+                        ["status"] = new JsonObject { ["phase"] = "Active" }
+                    });
+                    if (path.EndsWith("/installed-api-discovery", StringComparison.Ordinal))
+                        return scenario == "reappeared" ? KernelTests.Reply(200, live) : KernelTests.Reply(404, new JsonObject
+                        {
+                            ["apiVersion"] = "v1",
+                            ["kind"] = "Status",
+                            ["status"] = "Failure",
+                            ["reason"] = "NotFound",
+                            ["code"] = 404,
+                            ["details"] = new JsonObject { ["name"] = old.Name, ["kind"] = "services" }
+                        });
+                    return AdoptionPlanningTests.Inventory(request, currentDeployment, remaining) ??
+                        KernelTests.Reply(200, path.EndsWith("/installed-api-primary", StringComparison.Ordinal) ? remaining : currentDeployment);
+                });
+                using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+                var progress = new RemovalDependencies("scope-id",
+                    new Dictionary<string, WorkloadObjectTarget> { [scenario == "undeclared" ? "service:other" : "service:discovery"] = old });
+                Task CheckRemaining() => KubernetesAdoptionObjects.ConfirmRemovalDependenciesAsync(client, active,
+                    receipt, active.ConfirmedFact!.CurrentCompanions!, default, progress);
+                if (scenario == "current")
+                {
+                    await CheckRemaining();
+                    Assert.Equal("16", progress.Version("service:primary", next));
+                    Assert.Throws<InvalidDataException>(() => progress.Version("service:discovery", old));
+                    var sent = 0;
+                    Task Send(WorkloadObjectTarget target) => progress.DeleteNetworkAsync(client, "service:primary", target, () => sent++, default);
+                    using var other = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        progress.DeleteNetworkAsync(other, "service:primary", next, () => sent++, default));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => Send(next with { Identity = "recreated" }));
+                    await Assert.ThrowsAsync<k8s.Autorest.HttpOperationException>(() => Send(next));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => Send(next));
+                    Assert.Equal(1, sent);
+                    var preconditions = JsonNode.Parse(Assert.Single(api.Bodies))!["preconditions"]!;
+                    Assert.Equal("16", preconditions["resourceVersion"]!.GetValue<string>());
+                    Assert.Equal("primary-uid", preconditions["uid"]!.GetValue<string>());
+                }
+                else
+                {
+                    await Assert.ThrowsAsync<InvalidDataException>(CheckRemaining);
+                    Assert.Throws<InvalidDataException>(() => progress.Version("service:primary", next));
+                    Assert.Throws<InvalidDataException>(() => progress.RequireSubset(client, ["service:discovery", "service:other"]));
+                }
+                Assert.Throws<InvalidDataException>(() => progress.Version("service:primary", next with { Identity = "wrong" }));
+            }
             var savedPrimary = JsonSerializer.Deserialize(accepted.Receipt!, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)!;
+            var detached = submitPrimary with { Provider = provider with { Instance = ProviderInstanceId.New() } };
+            Assert.Throws<InvalidDataException>(() => InternalAdoptionTakeoverAction.Proof(detached));
+            var reviewed = new OwnedObjectOrigin("adopted-service:primary", Guid.Parse(deployment.ToString()), managed,
+                submitPrimary.Marker, 1, provider, earlier.ManagedTarget(submitPrimary), true);
+            var submitted = earlier.Prepare(submitPrimary);
+            Assert.Equal(new WorkloadObjectTarget("test", "Service", "installed-api-primary", "primary-uid"),
+                earlier.DescribeOwnedObject(reviewed, submitted, accepted.Receipt!));
+            foreach (var foreign in new[]
+            {
+                reviewed with { Managed = Guid.NewGuid() }, reviewed with { Marker = Guid.NewGuid() },
+                reviewed with { Role = "adopted-service:discovery" }, reviewed with { Observed = false },
+                reviewed with { Generation = 2 }
+            })
+                Assert.Throws<InvalidDataException>(() => earlier.DescribeOwnedObject(foreign, submitted, accepted.Receipt!));
+            foreach (var invalid in new[]
+            {
+                savedPrimary with { Network = savedPrimary.Network! with { Addresses = null! } },
+                savedPrimary with { Network = savedPrimary.Network! with { Families = null! } },
+                savedPrimary with { Network = savedPrimary.Network! with { Ports = null! } },
+                savedPrimary with { Network = savedPrimary.Network! with { Ports = [null!] } },
+                savedPrimary with { Source = ConfirmationSource.Response },
+                savedPrimary with { Retired = true }, savedPrimary with { Uid = "" }, savedPrimary with { Network = null }
+            })
+                Assert.Throws<InvalidDataException>(() => earlier.DescribeOwnedObject(reviewed, submitted,
+                    JsonSerializer.Serialize(invalid, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)));
+            var savedProof = savedPrimary.Intent.Baseline;
+            var savedTarget = savedProof.Objects.Single(item => item.Role == savedPrimary.Intent.Role);
+            foreach (var objects in new[]
+            {
+                savedProof.Objects.Append(savedTarget).ToArray(),
+                savedProof.Objects.Select(item => item == savedTarget ? item with { Group = "foreign" } : item).ToArray(),
+                savedProof.Objects.Select(item => item == savedTarget ? null! : item).ToArray()
+            })
+            {
+                var altered = savedPrimary.Intent with { Baseline = savedProof with { Objects = objects } };
+                Assert.Throws<InvalidDataException>(() => earlier.DescribeOwnedObject(reviewed,
+                    JsonSerializer.Serialize(altered, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent),
+                    JsonSerializer.Serialize(savedPrimary with { Intent = altered }, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)));
+            }
             var declaration = workload.Services.Single(item => item.Key == "primary");
             var previous = declaration with { Ports = declaration.Ports.SetItem("web", new(79, "web")) };
             var previousNetwork = savedPrimary.Network! with { Ports = [savedPrimary.Network!.Ports.Single() with { Port = 79 }] };

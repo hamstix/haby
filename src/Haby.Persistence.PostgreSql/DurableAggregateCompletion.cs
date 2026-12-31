@@ -68,7 +68,8 @@ internal static partial class DurableAggregateCompletion
                 !internalResourceStage && configuration.Manifest.Spec.Components.Values.Any(c => c.Workloads.Count != 0) ||
                 !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                     graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)) ||
-                graph.Nodes.Count + graph.ReusedResources.Count == 0 && !emptyStage) return null;
+                graph.Nodes.Count + graph.ReusedResources.Count == 0 && !emptyStage &&
+                    !(internalResourceStage && InternalResourceStage.RetainedOnly(inputs, graph))) return null;
             var stored = await ReadAsync(context, source, token, internalResourceStage);
             if (stored is not null) return internalResourceStage || owner.AppliedGeneration >= generation
                 ? new(source, owner, inputs, graph, stored) : null;
@@ -182,7 +183,8 @@ internal static partial class DurableAggregateCompletion
         var (row, proof) = stored.Value;
         var inputs = decodedSource?.Inputs ?? source.Inputs();
         var graph = acceptedGraph;
-        if (graph.Nodes.Count + graph.ReusedResources.Count == 0)
+        if (graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
+            !(internalResourceStage && InternalResourceStage.RetainedOnly(inputs, graph)))
         {
             if (internalResourceStage && InternalResourceStage.IsEmpty(inputs, graph))
                 _ = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(context, source, token) : await InternalGenerationAuthority.RequireStageAsync(context, source, token);

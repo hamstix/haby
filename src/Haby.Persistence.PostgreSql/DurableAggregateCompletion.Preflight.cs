@@ -140,7 +140,9 @@ internal static partial class DurableAggregateCompletion
             IsOrdinaryEmpty(source.Inputs(), DurableOperationGraphCodec.Decode(source.GraphJson));
 
         internal static bool IsOrdinaryEmpty(DurablePlanningInputs inputs, DurableOperationGraph graph) =>
-            graph.WorkloadUpdate is not null && !graph.HasIncompleteSupersession && InternalResourceStage.IsEmpty(inputs, graph) && inputs.Acquisitions.Resources.Count == 0;
+            graph.WorkloadUpdate is not null && !graph.HasIncompleteSupersession &&
+            graph.WorkloadUpdate.Document.ReferenceRetirements is null &&
+            InternalResourceStage.IsEmpty(inputs, graph) && inputs.Acquisitions.Resources.Count == 0;
 
         private static async Task<VerifiedEmptyStage?> CaptureAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
             DurableActionAdmission admission, CancellationToken token, bool completedRead, bool ownerLocked, bool allowMissing = false)
@@ -239,7 +241,8 @@ internal static partial class DurableAggregateCompletion
                 identities.Add(resource, identity.Id);
             }
             SnapshotContinuity? continuity = null;
-            if (closure is null && target.Baseline is not null && !InternalResourceStage.IsEmpty(root.Inputs(), target) &&
+            if (closure is null && target.Baseline is not null &&
+                (!InternalResourceStage.IsEmpty(root.Inputs(), target) || InternalResourceStage.FinalReferenceRetirement(target)) &&
                 (root.InternalEffects || !DurableActionAdmission.IsExportConfigurationOnly(root.Inputs(), target)))
             {
                 if (!await ResourceContinuity.ValidateAsync(db, deployment, target, token, referenceHistory, groupProofs: groupProofs)) return null;
@@ -250,8 +253,13 @@ internal static partial class DurableAggregateCompletion
             }
             List<ResourceReadyResult>? directResults = null;
             var directCredentials = new List<PreparedCredential>();
+            // The producer can confirm its own result without aggregate admission.
+            // Only a separate, fully admitted stage can join it to the prior Resource seal.
+            if (purpose == EvidencePurpose.InternalResourceStage && pending is not null &&
+                InternalResourceStage.FirstWorkloadProvision(root.Inputs(), target)) return null;
             if (purpose != EvidencePurpose.Publication && pending is null && !referenceHistory && admission is not null &&
                 (ResourceContinuity.IsOrdinaryResourceUpdate(target) ||
+                    root.InternalEffects && target.Nodes.Count > 0 && InternalResourceStage.ProvisionedRelease(root.Inputs(), target) ||
                     ResourceContinuity.IsCompletedReferenceRetirement(target) && target.WorkloadUpdate!.Document is { } retirement &&
                     owner.DesiredGeneration == generation && retirement.TargetGeneration == generation &&
                     (owner.AppliedGeneration == retirement.BaselineGeneration || owner.AppliedGeneration == generation) ||
@@ -289,7 +297,8 @@ internal static partial class DurableAggregateCompletion
                     !ResourceReadinessCoverage.IsComplete(configuration.Manifest.Spec.Resources.Keys.Select(x => x.Value),
                         graph.Nodes.Select(x => x.ResourceId.Value), graph.ReusedResources.Select(x => x.Resource.Value)) ||
                     graph.Nodes.Count + graph.ReusedResources.Count == 0 &&
-                        !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) : DurableActionAdmission.IsResourceFreeStage(inputs, graph)))
+                        !(row.InternalEffects ? InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.RetainedOnly(inputs, graph) :
+                            DurableActionAdmission.IsResourceFreeStage(inputs, graph)))
                     return null;
                 var sourceRead = completedRead || number != generation && (target.WorkloadUpdate is not null);
                 var verifiedSubmit = submitEmpty?.Matches(db, row, historical: false) == true;
@@ -537,7 +546,8 @@ internal static partial class DurableAggregateCompletion
         {
             var graph = DurableOperationGraphCodec.Decode(bound.GraphJson);
             var inputs = bound.Inputs();
-            if ((!ResourceContinuity.IsOrdinaryResourceUpdate(graph) && !ResourceContinuity.IsCompletedReferenceRetirement(graph) && !graph.HasIncompleteSupersession) || bound.Fingerprint != frozen.Fingerprint ||
+            var provisioned = bound.InternalEffects && graph.Nodes.Count > 0 && InternalResourceStage.ProvisionedRelease(inputs, graph);
+            if ((!provisioned && !ResourceContinuity.IsOrdinaryResourceUpdate(graph) && !ResourceContinuity.IsCompletedReferenceRetirement(graph) && !graph.HasIncompleteSupersession) || bound.Fingerprint != frozen.Fingerprint ||
                 frozen.Sources.Count != 1 || frozen.Sources[0].Row.GraphJson != bound.GraphJson) return false;
             var reservations = (await db.ProviderResourceReservations.AsNoTracking().Where(row => row.EnvironmentRecordId == bound.EnvironmentRecordId &&
                 row.ApplicationRecordId == bound.ApplicationRecordId).ToArrayAsync(token)).Select(row =>
@@ -547,6 +557,21 @@ internal static partial class DurableAggregateCompletion
             var credentials = new List<PreparedCredential>();
             if (await ResourceContinuity.ValidateOrdinaryResourceOutputsAsync(db, bound.DeploymentId, graph, contracts, codecs, admission,
                 inputs, reservations, false, token, credentials, results) != true) return false;
+            if (provisioned)
+            {
+                var current = proof.Resources.Where(item => item.SourceGeneration == bound.Generation).ToArray();
+                var expected = graph.Nodes.Select(node => node.ResourceId.Value).ToHashSet(StringComparer.Ordinal);
+                if (current.Length != expected.Count || !expected.SetEquals(current.Select(item => item.Resource)) ||
+                    current.Any(item => item.SourceFingerprint != bound.Fingerprint || item.Retained || item.Reintroduced ||
+                        frozen.Management.GetValueOrDefault(item.Resource) != item.ManagementId) ||
+                    !SameResults(original, results) ||
+                    !SameResults(proof.Resources.Where(item => item.SourceGeneration != bound.Generation).ToArray(), results)) return false;
+                var created = await ReadCurrentEvidenceAsync(db, frozen.Deployment, frozen.Generation, frozen.Sources, contracts,
+                    codecs.ToArray(), token, null, EvidencePurpose.InternalResourceStage, boundedOperationSelection: true,
+                    referenceHistory: false, snapshotProviderInputs: true, boundProof: proof);
+                return created is { Complete: true } && created.Credentials.Concat(credentials).SequenceEqual(frozen.Credentials) &&
+                    await CheckCredentialMetadataAsync(db, frozen, token);
+            }
             return SameResults(original, results) && SameResults(proof.Resources, results) &&
                 credentials.SequenceEqual(frozen.Credentials) && await CheckCredentialMetadataAsync(db, frozen, token);
         }
@@ -584,7 +609,7 @@ internal static partial class DurableAggregateCompletion
         DurableActionAdmission admission, CancellationToken token, bool completedRead = false, bool referenceHistory = false, bool joinFrozen = false)
     {
         if (!source.InternalEffects && DurableActionAdmission.IsResourceFreeStage(inputs, graph)) return true;
-        if (source.InternalEffects && InternalResourceStage.IsEmpty(inputs, graph))
+        if (source.InternalEffects && (InternalResourceStage.IsEmpty(inputs, graph) || InternalResourceStage.RetainedOnly(inputs, graph)))
         {
             _ = referenceHistory ? await InternalGenerationAuthority.RequireAuthenticationStageAsync(db, source, token) : completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, source, token) : await InternalGenerationAuthority.RequireStageAsync(db, source, token);
             return true;

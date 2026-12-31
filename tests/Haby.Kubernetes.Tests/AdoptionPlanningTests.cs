@@ -70,6 +70,74 @@ public sealed class AdoptionPlanningTests
     }
 
     [Fact]
+    public async Task Release_vacancy_protects_the_old_controller_and_all_runtime_account_recipients()
+    {
+        foreach (var scenario in new[] { "other", "pods", "replicasets", "deployments", "cronjobs", "old-set", "old-pod", "partial", "generic",
+            "alias", "contradiction", "null" })
+        {
+            var family = scenario switch
+            {
+                "other" or "partial" or "old-pod" or "generic" or "alias" or "null" => "pods",
+                "contradiction" => "deployments",
+                "old-set" => "replicasets",
+                _ => scenario
+            };
+            var api = new KernelTests.FakeApi((request, _) =>
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                if (request.RequestUri!.AbsolutePath.EndsWith("/deployments/worker", StringComparison.Ordinal))
+                    return scenario == "generic" ? KernelTests.Reply(404) : KernelTests.Reply(404, JsonNode.Parse("""
+                        {"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,
+                         "details":{"name":"worker","kind":"deployments","group":"apps"}}
+                        """u8)!.AsObject());
+                if (request.RequestUri.Segments.Last() != family) return Inventory(request) ?? KernelTests.Reply(404);
+                Assert.Contains("limit=512", request.RequestUri.Query, StringComparison.Ordinal);
+                var item = JsonNode.Parse("""
+                    {"metadata":{"name":"peer","namespace":"test","uid":"peer-uid","labels":{"app":"peer"}},
+                     "spec":{"containers":[{"name":"main","image":"peer"}]}}
+                    """u8)!.AsObject();
+                item["spec"]!["serviceAccountName"] = scenario is "other" or "old-set" or "partial" or "generic" ? "peer-runtime" : "worker-runtime";
+                if (scenario == "null")
+                    return KernelTests.Reply(200, JsonNode.Parse("""{"metadata":{"resourceVersion":"9"},"items":[null]}"""u8)!.AsObject());
+                if (scenario is "alias" or "contradiction")
+                {
+                    item["spec"]!["serviceAccount"] = "worker-runtime";
+                    item["spec"]!["serviceAccountName"] = scenario == "alias" ? null : "peer-runtime";
+                }
+                if (scenario == "old-pod")
+                {
+                    item["metadata"]!["labels"]![DeploymentIntents.ManagedKey] = "retiring";
+                    item["spec"]!["serviceAccountName"] = "default";
+                }
+                if (family != "pods")
+                {
+                    var template = item.DeepClone();
+                    var spec = new JsonObject
+                    {
+                        ["template"] = template,
+                        ["selector"] = JsonNode.Parse("""{"matchLabels":{"app":"peer"}}"""u8)
+                    };
+                    item["spec"] = family == "cronjobs" ? new JsonObject { ["jobTemplate"] = new JsonObject { ["spec"] = spec } } : spec;
+                }
+                if (scenario == "old-set")
+                    item["metadata"]!["ownerReferences"] = JsonNode.Parse("""
+                        [{"apiVersion":"apps/v1","kind":"Deployment","uid":"worker-uid","name":"worker","controller":true}]
+                        """u8);
+                var metadata = new JsonObject { ["resourceVersion"] = "9" };
+                if (scenario == "partial") metadata["continue"] = "next";
+                return KernelTests.Reply(200, new JsonObject { ["metadata"] = metadata, ["items"] = new JsonArray(item) });
+            });
+            using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+            var selector = new Dictionary<string, string> { ["app"] = "worker" };
+            Task Require() => NamedServiceExclusivity.RequireRetiredAsync(client, "test", "worker", "worker-uid",
+                scenario == "old-pod" ? null : "worker-runtime", selector,
+                new Dictionary<string, string>(selector) { [DeploymentIntents.ManagedKey] = "retiring" }, default);
+            if (scenario == "other") await Require();
+            else await Assert.ThrowsAsync<InvalidDataException>(Require);
+        }
+    }
+
+    [Fact]
     public async Task Ordinary_adoption_refuses_legacy_tier_removal_without_writing_any_object()
     {
         var workload = PreparationTests.Resolve("""
@@ -939,6 +1007,13 @@ public sealed class AdoptionPlanningTests
         Assert.Equal("created-service", result.Uid);
         Assert.Equal("10.43.1.15", Assert.Single(result.Network!.Addresses));
         Assert.True(create.ValidateReceipt(context, payload, recovered.Receipt!, true));
+        var origin = new OwnedObjectOrigin("adopted-service", Guid.Parse(context.Key.DeploymentId.ToString()),
+            context.ManagedIdentity, context.Marker, 1, provider, create.ManagedTarget(context), true);
+        Assert.Equal(new WorkloadObjectTarget("test", "Service", "installed-api", result.Uid),
+            create.DescribeOwnedObject(origin, payload, recovered.Receipt!));
+        var malformed = result with { Network = result.Network with { Addresses = [] } };
+        Assert.Throws<InvalidDataException>(() => create.DescribeOwnedObject(origin, payload,
+            JsonSerializer.Serialize(malformed, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt)));
 
         created["metadata"]!["annotations"]![DeploymentIntents.OperationKey] = Guid.NewGuid().ToString("N");
         var foreignApi = new KernelTests.FakeApi((_, _) => KernelTests.Reply(200, created));

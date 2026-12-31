@@ -22,7 +22,8 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
             row => row.DeploymentId == id && row.Generation == generation.Value, token);
         if (existing is not null)
         {
-            if (await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().AnyAsync(x =>
+            if (existing.ReleasedAt is null && !await CanContinueAsync(db, id, generation.Value, existing.Id, token) ||
+                await db.Set<UnusedWorkloadSupersessionRow>().AsNoTracking().AnyAsync(x =>
                 x.DeploymentId == id && x.Generation == generation.Value, token))
                 return new(DeploymentExecutionAdmissionStatus.Unavailable);
             return new(DeploymentExecutionAdmissionStatus.Existing, existing.Id, existing.ReleasedAt == null);
@@ -32,8 +33,17 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
         if (eligible is null || owner is null || owner.DesiredGeneration != generation.Value || owner.AppliedGeneration != eligible.Value.Applied)
             return new(DeploymentExecutionAdmissionStatus.Unavailable);
         var source = eligible.Value.Source;
-        if (!await MatchesAcceptedAsync(db, source, token))
+        try
+        {
+            var current = eligible.Value.PendingRelease is { } release
+                ? await PendingReleaseAsync(db, source, release, token)
+                : await MatchesAcceptedAsync(db, source, token);
+            if (!current) return new(DeploymentExecutionAdmissionStatus.Unavailable);
+        }
+        catch (Exception error) when (error is InvalidDataException or ArgumentException)
+        {
             return new(DeploymentExecutionAdmissionStatus.Unavailable);
+        }
         var finished = owner.AppliedGeneration == source.Generation;
         var now = clock.GetUtcNow();
         var execution = new DeploymentExecutionRow
@@ -52,7 +62,7 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
         return new(DeploymentExecutionAdmissionStatus.Admitted, execution.Id, !finished);
     }
 
-    private async Task<(DeploymentGenerationRow Source, long? Applied)?> ReadEligibleAsync(ManifestCatalogDbContext db,
+    private async Task<(DeploymentGenerationRow Source, long? Applied, DurableOperationGraph? PendingRelease)?> ReadEligibleAsync(ManifestCatalogDbContext db,
         Guid deployment, long generation, CancellationToken token)
     {
         try
@@ -67,11 +77,19 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
             var inputs = source.Inputs();
             var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
             graph.ValidateReferences(inputs);
+            var release = graph.WorkloadUpdate?.Document.Release is not null;
+            if (release && !source.InternalEffects) return null;
             if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint ||
                 graph.Nodes.Any(node => registry.Find(node.Action) is not { } handler ||
                     !registry.MatchesEvidence(node) || !handler.Supports(node) ||
                     node.Action.Admission.Mode != ResourceAcquisitionMode.Provision && handler is not IReadOnlyResourceObservationHandler))
                 return null;
+            if (release && owner.AppliedGeneration != generation)
+            {
+                if (!await InternalGenerationAuthority.WithReleaseSnapshotAsync(db,
+                    () => PendingReleaseAsync(db, source, graph, token), token)) return null;
+                return (source, owner.AppliedGeneration, graph);
+            }
             if (source.InternalEffects && owner.AppliedGeneration != generation)
                 _ = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
             else if (!source.InternalEffects &&
@@ -85,7 +103,7 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
                 if (source.InternalEffects) _ = await InitialRetirementCompletion.RequireProofAsync(db, source, token);
                 else if (await DurableAggregateCompletion.ReadAsync(db, source, token) is null) return null;
             }
-            return (source, owner.AppliedGeneration);
+            return (source, owner.AppliedGeneration, null);
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException)
         {
@@ -113,9 +131,50 @@ internal sealed class PostgreSqlDeploymentExecutionAdmission(
     {
         var id = Guid.Parse(deployment.ToString());
         await using var db = await contexts.CreateDbContextAsync(token);
-        return await db.DeploymentExecutions.AsNoTracking().Where(row => row.DeploymentId == id &&
+        var recorded = await db.DeploymentExecutions.AsNoTracking().Where(row => row.DeploymentId == id &&
             row.Generation == generation.Value).Select(row => new DeploymentExecutionContinuation(row.Id, row.ReleasedAt == null))
             .SingleOrDefaultAsync(token);
+        return recorded is { Active: true } && !await CanContinueAsync(db, id, generation.Value, recorded.Id, token) ? null : recorded;
+    }
+
+    // A recorded execution is not authority for another Desired generation. Do not
+    // reconstruct today's membership for an already released historical reply.
+    private static async Task<bool> CanContinueAsync(ManifestCatalogDbContext db, Guid id, long generation, Guid execution, CancellationToken token)
+    {
+        var source = await (from row in db.DeploymentGenerations.AsNoTracking()
+                            join owner in db.ApplicationDeployments.AsNoTracking() on row.DeploymentId equals owner.Id
+                            where row.DeploymentId == id && row.Generation == generation && owner.DesiredGeneration == generation &&
+                                row.EnvironmentRecordId == owner.EnvironmentRecordId && row.ApplicationRecordId == owner.ApplicationRecordId &&
+                                row.Presence == nameof(DesiredPresence.Present)
+                            select row).SingleOrDefaultAsync(token);
+        if (source is null) return false;
+        try
+        {
+            var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+            var inputs = source.Inputs();
+            graph.ValidateReferences(inputs);
+            if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != source.Fingerprint) return false;
+            if (graph.WorkloadUpdate?.Document.Release is null) return await MatchesAcceptedAsync(db, source, token);
+            return await InternalGenerationAuthority.WithReleaseSnapshotAsync(db, async () =>
+            {
+                if (execution == Guid.Empty || !await db.DeploymentExecutions.AsNoTracking().AnyAsync(row =>
+                    row.DeploymentId == id && row.Generation == generation && row.Id == execution && row.ReleasedAt == null, token))
+                    return false;
+                return await PendingReleaseAsync(db, source, graph, token);
+            }, token);
+        }
+        catch (Exception error) when (error is InvalidDataException or ArgumentException) { return false; }
+    }
+
+    // Admission reads precede execution scope. Mutation rechecks the exact scope under the owner lock.
+    private static async Task<bool> PendingReleaseAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+        DurableOperationGraph graph, CancellationToken token)
+    {
+        if (!source.InternalEffects || graph.WorkloadUpdate?.Document.Release is null ||
+            !await MatchesAcceptedAsync(db, source, token)) return false;
+        var current = await InternalGenerationAuthority.RequireStageAsync(db, source, token);
+        await InternalGenerationAuthority.RequireCurrentStageRightsAsync(db, current, token, graph);
+        return true;
     }
 
     public async ValueTask ReleaseObservedSubmissionAsync(ApplicationDeploymentId deployment, DeploymentGeneration generation,

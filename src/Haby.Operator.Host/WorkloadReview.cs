@@ -42,9 +42,38 @@ public sealed partial class ManifestOperatorService
                         _ => throw new InvalidDataException("Unknown delivery change.")
                     };
             }
+            if (item.Release is { } release)
+            {
+                summary.Release = new() { Action = Action(release.Action), ProviderId = release.Provider.ToString("D") };
+                if (release.Action == ReleaseChange.Create && item.Documents.Count > 0)
+                    summary.DeliveryEffect = WorkloadDeliveryEffect.Prepare;
+                foreach (var target in release.Targets)
+                {
+                    var value = new WorkloadReleaseTarget
+                    {
+                        Role = target.Role,
+                        Action = Action(target.Action),
+                        Scope = target.Scope,
+                        Kind = target.Kind,
+                        Name = target.Name
+                    };
+                    if (target.Identity is { } identity) value.Identity = identity;
+                    summary.Release.Targets.Add(value);
+                }
+            }
             summary.Documents.AddRange(item.Documents);
             result.Items.Add(summary);
         }
         return result;
+
+        static WorkloadReleaseAction Action(ReleaseChange change) => change switch
+        {
+            ReleaseChange.Create => WorkloadReleaseAction.Create,
+            ReleaseChange.Adopt => WorkloadReleaseAction.Adopt,
+            ReleaseChange.Update => WorkloadReleaseAction.Update,
+            ReleaseChange.Delete => WorkloadReleaseAction.Delete,
+            ReleaseChange.Unchanged => WorkloadReleaseAction.Unchanged,
+            _ => throw new InvalidDataException("Unknown release change.")
+        };
     }
 }

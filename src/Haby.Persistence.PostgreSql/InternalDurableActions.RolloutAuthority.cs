@@ -10,17 +10,18 @@ internal sealed partial class InternalDurableActions
 {
     private sealed record SubmittedMember(string Subject, Loaded Loaded, string Receipt, RolloutOrigin Origin,
         GenerationObservationAttemptRow Attempt, bool Expired = false);
-    private sealed record SubmittedSet(DeploymentGenerationRow Source, string[] Targets, SubmittedMember[] Members, Guid? Checkpoint, int RetainedWorkloads);
+    private sealed record SubmittedSet(DeploymentGenerationRow Source, string[] Targets, SubmittedMember[] Members, Guid? Checkpoint, int RetainedWorkloads, int? RemovedWorkloads = null);
     private sealed record WaitReadinessProof(SubmittedSet Set, OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);
     private sealed record WaitDependency(long Generation, string Operation, Guid Marker, Guid Managed, Guid Checkpoint, string Action, string Intent, Guid? Attempt, long Number,
         DateTimeOffset? Dispatched, DateTimeOffset? Finalized, string? Reason, string? Outcome, DateTimeOffset? AttemptFinished,
         Guid? Observation, Guid? ObservationAttempt, string? ObservationReceipt, string Contract, string Output, string Payload);
 
-    private async Task<WaitReadinessProof> CaptureWaitReadinessAsync(SubmittedSet sampled, CancellationToken token)
+    private async Task<WaitReadinessProof?> CaptureWaitReadinessAsync(SubmittedSet sampled, CancellationToken token)
     {
         var target = sampled.Source;
         var graph = DurableOperationGraphCodec.Decode(target.GraphJson);
-        var update = graph.WorkloadUpdate ?? throw new InvalidDataException("Wait readiness requires an exact update.");
+        var update = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Wait readiness requires an exact update.");
+        if (update.Release is not null) return null;
         await using var catalog = await contexts.CreateDbContextAsync(token);
         // The adapter sample and Provider work are over. The detached proof lives only
         // until this sample's RC publication, which independently fences current state.
@@ -29,10 +30,10 @@ internal sealed partial class InternalDurableActions
         var validations = new ResourceObservationReceiptIntegrity.WaitReadinessCapture(snapshot.TransactionId, target.DeploymentId);
         catalog.WaitReadinessReceipts = validations;
         var baseline = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
-            row.DeploymentId == target.DeploymentId && row.Generation == update.Document.BaselineGeneration, token);
+            row.DeploymentId == target.DeploymentId && row.Generation == update.BaselineGeneration, token);
         if (baseline.Inputs().Acquisitions.WorkloadDependencies is null ||
-            baseline.PlanId != update.Document.Plan ||
-            baseline.Fingerprint != update.Document.Fingerprint || baseline.EnvironmentRecordId != target.EnvironmentRecordId ||
+            baseline.PlanId != update.Plan ||
+            baseline.Fingerprint != update.Fingerprint || baseline.EnvironmentRecordId != target.EnvironmentRecordId ||
             baseline.ApplicationRecordId != target.ApplicationRecordId)
             throw new InvalidDataException("Wait Reference baseline differs.");
         var originGraph = DurableOperationGraphCodec.Decode(baseline.GraphJson);
@@ -183,9 +184,10 @@ internal sealed partial class InternalDurableActions
         var targets = inputs.Configuration!.Manifest.Spec.Components.SelectMany(c => c.Value.Workloads.Keys.Select(w =>
             Logical(new(c.Key, w)))).Order(StringComparer.Ordinal).ToArray();
         // Retain the accepted configuration-preparation recipient bound; never silently truncate a set.
-        if (targets.Length is 0 or > 512 || !targets.SequenceEqual(inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>()
-            .Select(Logical).Order(StringComparer.Ordinal))) throw new InvalidDataException("Unsupported observation target set.");
         graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        if ((targets.Length == 0) != WorkloadUpdateDocument.EmptyAfterWithdrawal(graph.WorkloadUpdate?.Document) ||
+            targets.Length > 512 || !targets.SequenceEqual(inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>()
+            .Select(Logical).Order(StringComparer.Ordinal))) throw new InvalidDataException("Unsupported observation target set.");
         var members = graph.WorkloadUpdate?.Document.Members;
         var retained = members?.Where(x => x.RetainsDeployment).Select(x => "Workload/" + x.Component + "/" + x.Workload)
             .ToHashSet(StringComparer.Ordinal);
@@ -211,10 +213,13 @@ internal sealed partial class InternalDurableActions
         // earlier member can have crossed a write or an authorization boundary.
         var singleUpdate = completedRead && persist && submission is null && waitProof is null && targets.Length == 1 &&
             db.Database.CurrentTransaction is not null && !graph.HasIncompleteSupersession &&
-            graph.WorkloadUpdate?.Document is { Applied: not null, ObsoletePublications.Length: 0 } &&
+            graph.WorkloadUpdate?.Document is { Release: null, Applied: not null, ObsoletePublications.Length: 0 } &&
             ResourceContinuity.IsOrdinaryResourceUpdate(graph);
         var confirmed = new List<SubmittedMember>();
         var intents = await SubmittedIntentsAsync(db, source, token);
+        var release = graph.WorkloadUpdate?.Document.Release;
+        if (release is not { Removed.Length: > 0 } && intents.Any(intent => intent.ActionMember.StartsWith("retire:", StringComparison.Ordinal)))
+            throw new InvalidDataException("Unexpected release deletion intent.");
         foreach (var subject in targets)
         {
             var candidate = SelectSubmittedAction(intents, subject);
@@ -255,10 +260,21 @@ internal sealed partial class InternalDurableActions
             confirmed.Add(new(subject, loaded, result.Receipt!, origin, latest, expiry is not null));
         }
         Guid? checkpoint = null;
-        if (confirmed.Count == targets.Length && await CompanionsConfirmedAsync(db, source, token, submission))
+        var complete = confirmed.Count == targets.Length && await CompanionsConfirmedAsync(db, source, token, submission);
+        RolloutOrigin[]? deletions = null;
+        if (release is { Removed.Length: > 0 })
+        {
+            if (complete) deletions = await ReadDeletionOriginsAsync(db, source, release, intents, token);
+            complete = deletions is not null;
+            if (!complete && await db.GenerationStageCheckpoints.AsNoTracking().AnyAsync(row => row.DeploymentId == source.DeploymentId &&
+                row.Generation == source.Generation && row.Stage == "WorkloadsSubmitted", token))
+                throw new InvalidDataException("Submitted release lost its terminal inventory.");
+        }
+        if (complete)
         {
             var evidence = RolloutJson.Encode(new SubmittedProof(1, "WorkloadsSubmitted", source.DeploymentId, source.Generation,
-                source.Fingerprint, confirmed.Select(x => x.Origin).ToArray()));
+                source.Fingerprint, confirmed.Select(x => x.Origin).ToArray())
+            { Deletions = deletions });
             if (persist && (targets.Length != 0 || authorizeRetained))
             {
                 checkpoint = await CheckpointAsync(db, source, "WorkloadsSubmitted", evidence, token);
@@ -277,7 +293,7 @@ internal sealed partial class InternalDurableActions
                 }
             }
         }
-        return new(source, targets, confirmed.ToArray(), checkpoint, retainedWorkloads);
+        return new(source, targets, confirmed.ToArray(), checkpoint, retainedWorkloads, release?.RemovedWorkloads);
     }
     private sealed record WaitSubmissionProof(DeploymentGenerationRow Source, Loaded Target,
         OwnedObjectRow[] Objects, WaitDependency[] Dependencies, RuntimeIdentityBindingRow? Binding);

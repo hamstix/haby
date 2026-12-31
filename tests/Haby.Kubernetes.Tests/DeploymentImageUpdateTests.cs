@@ -14,6 +14,608 @@ namespace Haby.Kubernetes.Tests;
 public sealed class DeploymentImageUpdateTests
 {
     [Fact]
+    public async Task Release_controller_recovery_requires_vacancy_and_never_redispatches_a_lost_delete()
+    {
+        var old = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var original = new InternalDeploymentAction(null!);
+        var intent = DeploymentIntents.Decode(original.Prepare(old));
+        var receipt = Receipt(intent);
+        var saved = DeploymentIntents.Encode(receipt);
+        var target = new WorkloadObjectTarget(intent.Namespace, "Deployment", intent.Name, receipt.Uid);
+        var fact = new WorkloadRemovalFact("deployment", old.Key.Generation.Value, old.Key.OperationId.Value,
+            Guid.NewGuid(), null, original.Contract.OutputContract, 4, ResourcesReadyCheckpointCodec.Hash(saved), false)
+        { Target = target };
+        var owner = new WorkloadRemoval(intent.Component, intent.Workload, old.ManagedIdentity,
+            Guid.Parse(old.Provider.Instance.ToString()), old.Provider.Configuration.Value, original.ManagedTarget(old),
+            new(receipt.Uid, intent.Target.Image), [fact, fact with { Role = "primary-action", Format = 0, Target = null }], null)
+        { PlacementId = Guid.NewGuid(), Observation = RemovalObservation(old, receipt.Uid) };
+        var step = new WorkloadDeletion(owner, fact);
+        var confirmed = old with { ConfirmedFact = new(old.Key, old.ManagedIdentity, old.Marker, DeploymentIntents.Encode(intent), saved) };
+        var current = old with
+        {
+            Key = new(old.Key.DeploymentId, DeploymentGeneration.Create(3), OperationId.Create(step.Operation)),
+            ActionMember = step.Member,
+            Marker = Guid.NewGuid(),
+            Deletion = new(step, confirmed, [], [])
+        };
+        var sends = 0;
+        var grants = 0;
+        var state = "live";
+        var calls = 0;
+        var streamFailure = false;
+        InternalReleaseDelete Adapter() => new(null!, _ => ValueTask.FromResult(new KernelClient(
+            new k8s.Kubernetes(new k8s.KubernetesClientConfiguration { Host = "https://fixture.invalid" },
+            new KernelTests.FakeApi((request, _) =>
+            {
+                calls++;
+                if (state == "io") throw new IOException("Read failed.");
+                var path = request.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/selfsubjectreviews", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, JsonNode.Parse("""{"status":{"userInfo":{"username":"operator"}}}"""u8)!.AsObject());
+                if (path.EndsWith("/selfsubjectaccessreviews", StringComparison.Ordinal))
+                {
+                    grants++;
+                    return KernelTests.Reply(200, new JsonObject { ["status"] = new JsonObject { ["allowed"] = state == "live" } });
+                }
+                if (path == "/api/v1/namespaces/" + target.Scope)
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["name"] = target.Scope, ["uid"] = state == "namespace" ? "other" : "scope-id" },
+                        ["status"] = new JsonObject { ["phase"] = "Active" }
+                    });
+                if (path.EndsWith("/horizontalpodautoscalers", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, JsonNode.Parse("""{"metadata":{"resourceVersion":"11"},"items":[]}"""u8)!.AsObject());
+                if (AdoptionPlanningTests.Inventory(request) is { } inventory) return inventory;
+                Assert.Equal($"/apis/apps/v1/namespaces/{target.Scope}/deployments/{target.Name}", path);
+                if (request.Method == HttpMethod.Delete)
+                {
+                    sends++;
+                    state = "gone";
+                    if (streamFailure) throw new IOException("Read failed.");
+                    throw new HttpRequestException("Response lost.");
+                }
+                Assert.Equal(HttpMethod.Get, request.Method);
+                if (state is "live" or "recreated")
+                    return KernelTests.Reply(200, KernelTests.Object(intent, state == "live" ? target.Identity : "new"));
+                return KernelTests.Reply(404, new JsonObject
+                {
+                    ["apiVersion"] = "v1",
+                    ["kind"] = "Status",
+                    ["status"] = "Failure",
+                    ["reason"] = "NotFound",
+                    ["code"] = 404,
+                    ["details"] = new JsonObject { ["name"] = target.Name, ["group"] = "apps", ["kind"] = "deployments" }
+                });
+            })))));
+        var adapter = Adapter();
+        var payload = adapter.Prepare(current);
+        Assert.False(adapter.Validate(current with { ActionMember = "" }, payload));
+        Assert.False(adapter.Validate(current with { Deletion = current.Deletion with { Original = old } }, payload));
+        Assert.False(adapter.Validate(current with { Deletion = current.Deletion with { Predecessors = [step.Operation] } }, payload));
+        state = "io";
+        Assert.Equal(InternalActionOutcome.Refused, (await adapter.ExecuteAsync(current, payload, default)).Outcome);
+        Assert.Equal((0, 0), (grants, sends));
+        foreach (var stream in new[] { false, true })
+        {
+            state = "live";
+            sends = grants = 0;
+            streamFailure = stream;
+            var result = await adapter.ExecuteAsync(current, payload, default);
+            Assert.Equal(InternalActionOutcome.Uncertain, result.Outcome);
+            Assert.Equal((1, 1), (grants, sends));
+            foreach (var sample in new[] { "io", "namespace", "recreated", "gone" })
+            {
+                state = sample;
+                var recovered = await Adapter().ObserveAsync(current, payload, default);
+                Assert.Equal(sample == "gone" ? InternalActionOutcome.Confirmed : InternalActionOutcome.NotConfirmed, recovered.Outcome);
+                if (sample == "gone")
+                {
+                    Assert.True(adapter.ValidateReceipt(current, payload, recovered.Receipt!, true));
+                    IInternalDeletionHandler observer = Adapter();
+                    var required = observer.VacancyCalls(step, new());
+                    Assert.Equal(17, required);
+                    foreach (var tooSmall in new RecipientObservationOptions[]
+                    {
+                        new(MaximumObjects: 511), new(MaximumResponseBytes: 4194303), new(MaximumCalls: required - 1)
+                    }) Assert.Throws<InvalidDataException>(() => observer.VacancyCalls(step, tooSmall));
+                    calls = 0;
+                    var again = await observer.ObserveAsync(current, payload, default);
+                    Assert.Equal(required, calls);
+                    Assert.Equal(recovered.Receipt, again.Receipt);
+                    Assert.True(observer.ValidateDeletion(step, current.Key, current.Marker, payload, again.Receipt!, observed: true));
+                }
+                Assert.Equal((1, 1), (grants, sends));
+            }
+        }
+    }
+
+    private static DurableActionPayload RemovalObservation(InternalActionContext basis, string uid)
+    {
+        var intent = DeploymentIntents.Prepare(InternalDeploymentAction.Resolve(basis), Guid.Parse(basis.Key.DeploymentId.ToString()),
+            basis.ManagedIdentity, basis.Key.Generation.Value, basis.Marker);
+        return RemovalSnapshot.Capture(KernelTests.Object(intent, uid), "scope-id", intent, Receipt(intent) with { Uid = uid }, null);
+    }
+
+    private static async Task VerifyMixedReview(InternalActionContext[] installed, DurablePlanningInputs next,
+        DeploymentImageUpdateDocument delta)
+    {
+        var api = installed[0];
+        var worker = installed[1];
+        var adapter = new InternalDeploymentAction(null!);
+        var current = adapter.ManagedTarget(api);
+        var member = new WorkloadUpdateMember("api", "main", api.ManagedIdentity, current.Contract, current.Format, current.Payload,
+            api.Key.OperationId.Value, Guid.NewGuid(), null, DeploymentImageUpdate.Payload(delta), []);
+        var subject = next.Providers.Entries.Keys.OfType<ProviderInput.Workload>().Single(x => x.Component.Value == "consumer");
+        var workload = InternalDeploymentAction.Resolve(next, "v2", subject);
+        var provider = Guid.Parse(workload.Provider.Instance.ToString());
+        var acquire = new WorkloadAdoptionMember("consumer", "main", provider, 1, workload.Placement.Declaration.Namespace,
+            [new("deployment", AdoptionObjectAction.Create)]);
+        var proof = KubernetesAdoptionPlanning.Project(workload, acquire, null, null, null, false, null);
+        var addition = new WorkloadAddition(acquire, new(KubernetesAdoptionPlanning.Format,
+            JsonSerializer.Serialize(proof, AdoptionProofJson.Default.KubernetesAdoptionProof)), [], RuntimeIdentityCodec.Target(workload),
+            [WorkloadAddition.Pin("deployment", adapter.Contract, adapter.ObservationRecovery)]);
+        var target = InternalDeploymentAction.Resolve(worker).Objects.Single(x => x.Kind == "Deployment");
+        var primary = new WorkloadRemovalFact("primary-action", 2, worker.Key.OperationId.Value, Guid.NewGuid(), null,
+            adapter.Contract.OutputContract, 0, new string('A', 64), false);
+        var physical = primary with
+        {
+            Role = "deployment",
+            Format = 4,
+            Target = new(target.Namespace, target.Kind, target.Name, "worker-uid")
+        };
+        var removed = new WorkloadRemoval("worker", "main", worker.ManagedIdentity, provider, 1, adapter.ManagedTarget(worker),
+            new("worker-uid", "registry.example/worker:v1"), [physical, primary], null)
+        { PlacementId = Guid.NewGuid(), Observation = RemovalObservation(worker, "worker-uid") };
+        var document = new WorkloadUpdateDocument(2, Guid.Parse(api.Key.DeploymentId.ToString()), 3,
+            new(2, Guid.NewGuid(), "v6:" + new string('B', 64), Guid.NewGuid(), new string('C', 64), WorkloadAppliedBaselineKind.Workload),
+            [member], [], [], [], [])
+        { Release = new([addition], [removed]) };
+        var manifest = next.Providers.Declaration;
+        var revision = new ManifestRevision(ManifestRevisionId.New(), next.Revision, manifest.ApplicationId,
+            ApplicationVersion.Create("v2"), manifest.InputApiVersion, 3, manifest, new([], false), new("operator", DateTimeOffset.UtcNow));
+        var review = new DescribeWorkloadPlan(new ReviewQuery(revision), [new KubernetesWorkloadPlanDescriber()]);
+        async Task<WorkloadPlanDescription> Describe(WorkloadUpdateDocument content)
+        {
+            var graph = new DurableOperationGraph([], baseline: new(api.Key.DeploymentId, 2, content.Fingerprint))
+                .WithWorkloadUpdate(new WorkloadUpdateInventory(content));
+            return await review.ExecuteAsync(next, DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph)), default);
+        }
+        var result = await Describe(document);
+        Assert.Equal(WorkloadPlanDescriptionStatus.Available, result.Status);
+        Assert.Equal(new[] { "api", "consumer", "worker" }, result.Items.Select(x => x.Component));
+        Assert.Equal(new[] { ReleaseChange.Update, ReleaseChange.Create, ReleaseChange.Delete }, result.Items.Select(x => x.Release!.Action));
+        Assert.Equal(DeploymentChange.TemplateRollout, result.Items[0].Update!.Deployment);
+        Assert.Equal(delta.Uid, Assert.Single(result.Items[0].Release!.Targets).Identity);
+        Assert.Null(Assert.Single(result.Items[1].Release!.Targets).Identity);
+        Assert.Equal("worker-uid", Assert.Single(result.Items[2].Release!.Targets).Identity);
+        var malformedObservation = removed with { Observation = new("unknown", "{}") };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([addition], [malformedObservation]) })).Status);
+        // Distinct Provider IDs alone cannot prove distinct clusters.
+        var alias = removed with { Provider = Guid.NewGuid() };
+        var occupied = Assert.Single(result.Items[1].Release!.Targets);
+        var collision = alias with
+        {
+            Target = RuntimeIdentityCodec.Target(workload),
+            Facts = [physical with { Target = new(occupied.Scope, occupied.Kind, occupied.Name, "worker-uid") }, primary]
+        };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([addition], [collision]) })).Status);
+        var duplicate = alias with
+        {
+            Confirmation = removed.Confirmation with { Identity = delta.Uid },
+            Facts = [physical with { Target = physical.Target! with { Identity = delta.Uid } }, primary]
+        };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([addition], [duplicate]) })).Status);
+        var service = InternalDeploymentAction.Resolve(api).Objects.Single(x => x.Kind == "Service");
+        var shadow = physical with
+        {
+            Role = "adopted-service:primary",
+            Operation = "create-service",
+            Attempt = Guid.NewGuid(),
+            Contract = "haby.kubernetes.adoption-takeover-receipt/v1",
+            Format = 1,
+            Target = new(service.Namespace, service.Kind, service.Name, "worker-service-uid")
+        };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([addition], [alias with { Facts = [shadow, physical, primary] }]) })).Status);
+        var detached = addition with { Target = removed.Target };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([detached], [removed]) })).Status);
+        var changed = addition with { PrepareDocuments = ["foreign"] };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+            (await Describe(document with { Release = new([changed], [removed]) })).Status);
+        foreach (var missing in new[] { proof with { Documents = ["foreign"] }, proof with { Objects = null! },
+            proof with { Objects = [null!] }, proof with { Target = null! } })
+        {
+            var damaged = addition with
+            {
+                Proof = new(KubernetesAdoptionPlanning.Format,
+                JsonSerializer.Serialize(missing, AdoptionProofJson.Default.KubernetesAdoptionProof))
+            };
+            Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable,
+                (await Describe(document with { Release = new([damaged], [removed]) })).Status);
+        }
+        var wrong = member with { TargetPayload = adapter.ManagedTarget(worker).Payload };
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable, (await Describe(document with { Members = [wrong] })).Status);
+    }
+
+    private sealed class ReviewQuery(ManifestRevision revision) : IManifestRevisionQuery
+    {
+        public ValueTask<ManifestRevision?> FindAsync(ManifestRevisionRef reference, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<ManifestRevision?>(revision);
+    }
+
+    [Fact]
+    public async Task Release_preflight_rechecks_fresh_rights_and_namespace_identity_around_the_exact_read()
+    {
+        var old = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var intent = DeploymentIntents.Prepare(InternalDeploymentAction.Resolve(old), Guid.Parse(old.Key.DeploymentId.ToString()),
+            old.ManagedIdentity, old.Key.Generation.Value, old.Marker);
+        var receipt = Receipt(intent);
+        var target = new WorkloadObjectTarget(intent.Namespace, "Deployment", intent.Name, receipt.Uid);
+        foreach (var scenario in new[] { "current", "anonymous", "denied", "hpa", "kind", "namespace", "recreated",
+            "delete", "lost", "conflict", "invalid", "missing", "stale-scope", "stale-label", "dependency" })
+        {
+            var namespaces = 0;
+            var reads = 0;
+            var reviews = 0;
+            var api = new KernelTests.FakeApi((request, _) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/selfsubjectreviews", StringComparison.Ordinal))
+                {
+                    Assert.Equal(HttpMethod.Post, request.Method);
+                    var user = scenario == "anonymous" ? "system:anonymous" : "operator";
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["status"] = new JsonObject
+                        { ["userInfo"] = new JsonObject { ["username"] = user } }
+                    });
+                }
+                if (path.EndsWith("/selfsubjectaccessreviews", StringComparison.Ordinal))
+                {
+                    Assert.Equal(HttpMethod.Post, request.Method);
+                    reviews++;
+                    return KernelTests.Reply(200, new JsonObject { ["status"] = new JsonObject { ["allowed"] = scenario != "denied" } });
+                }
+                if (request.Method == HttpMethod.Delete)
+                {
+                    Assert.Equal($"/apis/apps/v1/namespaces/{target.Scope}/deployments/{target.Name}", path);
+                    if (scenario == "lost") throw new HttpRequestException("Response lost.");
+                    if (scenario is "conflict" or "invalid") return KernelTests.Reply(scenario == "conflict" ? 409 : 422, new JsonObject());
+                    return KernelTests.Reply(200, KernelTests.Object(intent, receipt.Uid));
+                }
+                Assert.Equal(HttpMethod.Get, request.Method);
+                if (path == "/api/v1/namespaces/" + target.Scope)
+                {
+                    var uid = ++namespaces > 1 && scenario == "namespace" ? "replaced" : "scope-id";
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["name"] = target.Scope, ["uid"] = uid },
+                        ["status"] = new JsonObject { ["phase"] = "Active" }
+                    });
+                }
+                if (path.EndsWith("/horizontalpodautoscalers", StringComparison.Ordinal))
+                {
+                    Assert.Contains("limit=512", request.RequestUri.Query, StringComparison.Ordinal);
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["resourceVersion"] = "1" },
+                        ["items"] = scenario == "hpa" ? new JsonArray(new JsonObject()) : new JsonArray()
+                    });
+                }
+                Assert.Equal($"/apis/apps/v1/namespaces/{target.Scope}/deployments/{target.Name}", path);
+                reads++;
+                if (scenario == "missing") return KernelTests.Reply(404, new JsonObject());
+                var live = KernelTests.Object(intent, scenario == "recreated" ? "other" : receipt.Uid, "28");
+                if (scenario == "stale-label") live["spec"]!["template"]!["metadata"]!["labels"]!["extra"] = "drift";
+                if (scenario == "kind") live["kind"] = "Service";
+                return KernelTests.Reply(200, live);
+            });
+            using var client = new k8s.Kubernetes(new k8s.KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+            WorkloadObjectTarget[] targets = [target, new(target.Scope, "ServiceAccount", target.Name + "-runtime", "account"),
+                new(target.Scope, "Service", "api", "service"), new(target.Scope, "Ingress", "external", "ingress")];
+            if (scenario is "delete" or "lost" or "conflict" or "invalid" or "missing" or "stale-scope" or "stale-label" or "dependency")
+            {
+                var approved = RemovalSnapshot.Capture(KernelTests.Object(intent, receipt.Uid),
+                    scenario == "stale-scope" ? "changed" : "scope-id", intent, receipt, null);
+                var remainingReads = 0;
+                var sends = 0;
+                Task Delete() => RemovalPreflight.DeleteDeploymentAsync(client, intent, receipt, null, approved, _ =>
+                {
+                    remainingReads++;
+                    return scenario == "dependency" ? throw new InvalidDataException() : Task.CompletedTask;
+                }, () => sends++, default);
+                if (scenario == "lost") await Assert.ThrowsAsync<HttpRequestException>(Delete);
+                else if (scenario is "missing" or "conflict" or "invalid") await Assert.ThrowsAsync<k8s.Autorest.HttpOperationException>(Delete);
+                else if (scenario == "delete") await Delete();
+                else await Assert.ThrowsAsync<InvalidDataException>(Delete);
+                if (scenario is "stale-scope" or "stale-label") Assert.Equal(0, remainingReads);
+                Assert.Equal(api.Methods.Count(method => method == "DELETE"), sends);
+                if (scenario is "delete" or "lost" or "conflict" or "invalid")
+                {
+                    Assert.Single(api.Methods, method => method == "DELETE");
+                    var options = JsonNode.Parse(api.Bodies.Last())!;
+                    Assert.Equal("Foreground", options["propagationPolicy"]!.GetValue<string>());
+                    Assert.Equal(receipt.Uid, options["preconditions"]!["uid"]!.GetValue<string>());
+                    Assert.Equal("28", options["preconditions"]!["resourceVersion"]!.GetValue<string>());
+                }
+                else Assert.DoesNotContain("DELETE", api.Methods);
+                continue;
+            }
+            Task<DurableActionPayload> Observe() => RemovalPreflight.ObserveAsync(client, intent, receipt, null, targets, default);
+            if (scenario == "current")
+            {
+                Assert.Equal("scope-id", RemovalSnapshot.Decode(await Observe(), intent, receipt).NamespaceUid);
+                Assert.Equal((2, 1, 4), (namespaces, reads, reviews));
+                var requests = api.Bodies.Skip(1).Select(value => JsonNode.Parse(value)!["spec"]!["resourceAttributes"]!).ToArray();
+                Assert.All(requests, item =>
+                {
+                    Assert.Equal("delete", item["verb"]!.GetValue<string>());
+                    Assert.Equal(intent.Namespace, item["namespace"]!.GetValue<string>());
+                });
+                Assert.Equal(new[] { "apps/deployments/" + target.Name, "/serviceaccounts/" + target.Name + "-runtime",
+                    "/services/api", "networking.k8s.io/ingresses/external" },
+                    requests.Select(item => $"{item["group"]}/{item["resource"]}/{item["name"]}"));
+            }
+            else if (scenario == "recreated")
+                await Assert.ThrowsAsync<Haby.Kubernetes.Contracts.WorkloadContractException>(Observe);
+            else await Assert.ThrowsAsync<InvalidDataException>(Observe);
+            if (scenario is "denied" or "anonymous" or "hpa") Assert.Equal(0, reads);
+        }
+    }
+
+    [Fact]
+    public void Release_observation_pins_namespace_selector_and_labels_without_pinning_status_churn()
+    {
+        var old = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var intent = DeploymentIntents.Prepare(InternalDeploymentAction.Resolve(old), Guid.Parse(old.Key.DeploymentId.ToString()),
+            old.ManagedIdentity, old.Key.Generation.Value, old.Marker);
+        var receipt = Receipt(intent);
+        var live = KernelTests.Object(intent, receipt.Uid);
+        var template = live["spec"]!["template"]!["metadata"]!["labels"]!;
+        template["unrelated"] = "retained";
+        DurableActionPayload Capture(string uid = "namespace-uid") =>
+            RemovalSnapshot.Capture(live, uid, intent, receipt, null);
+        var proof = Capture();
+        var saved = RemovalSnapshot.Decode(proof, intent, receipt);
+        Assert.Equal(receipt.Uid, saved.DeploymentUid);
+        Assert.Equal("retained", saved.Labels["unrelated"]);
+        Assert.DoesNotContain(intent.Target.Image, proof.Json, StringComparison.Ordinal);
+        Assert.Throws<InvalidDataException>(() => RemovalSnapshot.Decode(proof with { Json = proof.Json + " " }, intent, receipt));
+        Assert.Throws<InvalidDataException>(() => RemovalSnapshot.Decode(proof, intent, receipt with { Uid = "foreign" }));
+        Assert.NotEqual(proof, Capture("other-namespace"));
+        live["metadata"]!["resourceVersion"] = "23";
+        Assert.Equal(proof, Capture());
+        template["unrelated"] = "changed";
+        Assert.NotEqual(proof, Capture());
+        live["spec"]!["replicas"] = receipt.Projection.Replicas + 1;
+        Assert.Throws<InvalidDataException>(() => Capture());
+        live["spec"]!["replicas"] = receipt.Projection.Replicas;
+        live["metadata"]!["ownerReferences"] = JsonNode.Parse("""[{"kind":"Deployment","name":"other","uid":"other"}]"""u8);
+        Assert.Throws<InvalidDataException>(() => Capture());
+
+        var selected = DeploymentIntents.Prepare(PreparationTests.Resolve("""
+            {"image":{"reference":"registry.example/worker:v1"},"selector":{"app":"worker"}}
+            """, """{"namespace":"test"}"""), intent.Owner, intent.ManagedWorkload, intent.TargetGeneration, intent.Operation);
+        var selectedReceipt = Receipt(selected);
+        var original = KernelTests.Object(selected, selectedReceipt.Uid);
+        var explicitProof = RemovalSnapshot.Capture(original, "scope-id", selected, selectedReceipt, null);
+        var selector = RemovalSnapshot.Decode(explicitProof, selected, selectedReceipt).Selector;
+        Assert.Equal("worker", selector["app"]);
+        var inherited = selected.Target with { Selection = null, AdoptedAccount = "default", AdoptedSelector = KubernetesAdoptionPlanning.SelectorHash(selector) };
+        var changed = selected with { Target = inherited, ExpectedUid = selectedReceipt.Uid, LastConfirmed = inherited };
+        var inheritedReceipt = Receipt(changed);
+        var inheritedProof = RemovalSnapshot.Capture(original, "scope-id", changed, inheritedReceipt, null);
+        Assert.Equal(selector, RemovalSnapshot.Decode(inheritedProof, changed, inheritedReceipt).Selector);
+    }
+
+    [Fact]
+    public void The_release_deletion_receipt_is_bound_to_one_active_origin_and_one_new_operation()
+    {
+        var old = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var adapter = new InternalDeploymentAction(null!);
+        var workload = InternalDeploymentAction.Resolve(old);
+        var target = workload.Objects.Single(x => x.Kind == "Deployment");
+        var primary = new WorkloadRemovalFact("primary-action", 1, "origin", Guid.NewGuid(), Guid.NewGuid(),
+            adapter.Contract.OutputContract, 0, new string('A', 64), false);
+        var physical = primary with
+        {
+            Role = "deployment",
+            Format = 4,
+            Target = new(target.Namespace, target.Kind, target.Name, "original-uid")
+        };
+        var removed = new WorkloadRemoval(workload.Input.Component.Value, workload.Input.Id.Value, old.ManagedIdentity,
+            Guid.Parse(old.Provider.Instance.ToString()), old.Provider.Configuration.Value, adapter.ManagedTarget(old),
+            new("original-uid", workload.ImageReference), [physical, primary], null)
+        { PlacementId = Guid.NewGuid(), Observation = RemovalObservation(old, "original-uid") };
+        var step = new WorkloadDeletion(removed, physical);
+        var key = new DurableOperationKey(old.Key.DeploymentId, DeploymentGeneration.Create(2), OperationId.Create(step.Operation));
+        var marker = Guid.NewGuid();
+        Assert.Equal(WorkloadDeletionStage.Controller, RemovalJournal.Stage(step));
+        foreach (var (role, kind, expected) in new[]
+        {
+            ("adopted-ingress:public", "Ingress", WorkloadDeletionStage.Route),
+            ("adopted-service:public", "Service", WorkloadDeletionStage.Network),
+            ("adopted-headless", "Service", WorkloadDeletionStage.Network),
+            ("runtime-identity", "ServiceAccount", WorkloadDeletionStage.RuntimeIdentity)
+        })
+        {
+            var account = kind == "ServiceAccount";
+            var origin = physical with
+            {
+                Role = role,
+                Operation = role,
+                Attempt = Guid.NewGuid(),
+                Format = 1,
+                Contract = account ? "haby.kubernetes.runtime-account-receipt/v1" : "haby.kubernetes.adoption-takeover-receipt/v1",
+                Target = new(target.Namespace, kind, account ? target.Name + "-runtime" : "public", "another")
+            };
+            var deletion = new WorkloadDeletion(removed with { Facts = [physical, primary, origin] }, origin);
+            Assert.Equal(expected, RemovalJournal.Stage(deletion));
+            Assert.Throws<InvalidDataException>(() => RemovalJournal.Stage(deletion with { Owner = removed }));
+        }
+        var intent = RemovalJournal.Prepare(step, key, marker);
+        var receipt = RemovalJournal.Receipt(intent, false);
+        Assert.True(RemovalJournal.Matches(step, key, marker, intent, receipt, false));
+        var replaced = removed.Observation with { Json = removed.Observation.Json.Replace("scope-id", "changed", StringComparison.Ordinal) };
+        Assert.NotEqual(removed.Observation, replaced);
+        Assert.False(RemovalJournal.Matches(new(removed with { Observation = replaced }, physical), key, marker, intent, receipt, false));
+        Assert.True(RemovalJournal.Matches(step, key, marker, intent, RemovalJournal.Receipt(intent, true), true));
+        Assert.False(RemovalJournal.Matches(step, key, marker, intent, receipt, true));
+        Assert.False(RemovalJournal.Matches(step, key, marker, intent + " ", receipt, false));
+        Assert.False(RemovalJournal.Matches(step, key, marker, intent, receipt + " ", false));
+        Assert.False(RemovalJournal.Matches(step, key, Guid.NewGuid(), intent, receipt, false));
+        Assert.False(RemovalJournal.Matches(step, key with { Generation = DeploymentGeneration.Create(3) }, marker, intent, receipt, false));
+        Assert.False(RemovalJournal.Matches(step, old.Key, marker, intent, receipt, false));
+        foreach (var owner in new[] { removed with { Provider = Guid.NewGuid() }, removed with { Configuration = 2 },
+            removed with { ManagedIdentity = Guid.NewGuid() }, removed with { Component = "peer" },
+            removed with { Facts = [physical, physical, primary] }, removed with { Facts = [primary] } })
+            Assert.False(RemovalJournal.Matches(new(owner, physical), key, marker, intent, receipt, false));
+        foreach (var origin in new[] { physical with { Observation = null }, physical with { ReceiptHash = new string('B', 64) },
+            physical with { Target = physical.Target! with { Identity = "replacement" } }, physical with { Operation = "foreign" } })
+            Assert.False(RemovalJournal.Matches(new(removed with { Facts = [origin, primary] }, origin), key, marker, intent, receipt, false));
+        foreach (var invalid in new[] { primary, physical with { Retired = true }, physical with { Role = "adopted-service" } })
+        {
+            var detached = new WorkloadDeletion(removed with { Facts = [physical, invalid, primary] }, invalid);
+            Assert.Throws<InvalidDataException>(() => RemovalJournal.Prepare(detached, key, marker));
+        }
+    }
+
+    [Fact]
+    public async Task An_empty_release_still_reviews_the_exact_current_deletion_targets()
+    {
+        var old = InternalDeploymentPlacementTests.Contexts(false)[0];
+        var inputs = Target(old, root => root["spec"]!["components"] = new JsonObject(), rebuildProviders: true);
+        var manifest = inputs.Providers.Declaration;
+        var revision = new ManifestRevision(ManifestRevisionId.New(), inputs.Revision, manifest.ApplicationId,
+            ApplicationVersion.Create("v2"), manifest.InputApiVersion, 3, manifest, new([], false), new("operator", DateTimeOffset.UtcNow));
+        var adapter = new InternalDeploymentAction(null!);
+        var workload = InternalDeploymentAction.Resolve(old);
+        var target = workload.Objects.Single(x => x.Kind == "Deployment");
+        var primary = new WorkloadRemovalFact("primary-action", 1, "origin", Guid.NewGuid(), null,
+            adapter.Contract.OutputContract, 0, new string('A', 64), false);
+        var physical = primary with
+        {
+            Role = "deployment",
+            Format = 4,
+            Target = new(target.Namespace, target.Kind, target.Name, "original-uid")
+        };
+        var removed = new WorkloadRemoval(workload.Input.Component.Value, workload.Input.Id.Value, old.ManagedIdentity,
+            Guid.Parse(old.Provider.Instance.ToString()), old.Provider.Configuration.Value, adapter.ManagedTarget(old),
+            new("original-uid", workload.ImageReference), [physical, primary], null)
+        { PlacementId = Guid.NewGuid(), Observation = RemovalObservation(old, "original-uid") };
+        var document = new WorkloadUpdateDocument(2, Guid.Parse(old.Key.DeploymentId.ToString()), 2,
+            new(1, Guid.NewGuid(), "v6:" + new string('B', 64), Guid.NewGuid(), new string('C', 64), WorkloadAppliedBaselineKind.Workload),
+            [], [], [], [], [])
+        { Release = new([], [removed]) };
+        var graph = new DurableOperationGraph([], baseline: new(old.Key.DeploymentId, 1, document.Fingerprint))
+            .WithWorkloadUpdate(new WorkloadUpdateInventory(document));
+        var description = new DescribeWorkloadPlan(new ReviewQuery(revision), [new KubernetesWorkloadPlanDescriber()]);
+        var result = await description.ExecuteAsync(inputs, DurableOperationGraphCodec.Decode(DurableOperationGraphCodec.Encode(graph)), default);
+        Assert.Equal(WorkloadPlanDescriptionStatus.Available, result.Status);
+        var item = Assert.Single(result.Items);
+        Assert.Equal(target.Name, item.TargetName);
+        Assert.Equal(ReleaseChange.Delete, item.Release!.Action);
+        Assert.Equal("original-uid", Assert.Single(item.Release.Targets).Identity);
+        var unknown = physical with
+        {
+            Role = "runtime-identity",
+            Format = 1,
+            Operation = "account",
+            Attempt = Guid.NewGuid(),
+            Target = new(target.Namespace, "Service", "foreign", "foreign-uid")
+        };
+        var malformed = document with { Release = new([], [removed with { Facts = [physical, primary, unknown] }]) };
+        Assert.Throws<InvalidDataException>(() => new WorkloadUpdateInventory(malformed));
+        malformed = malformed with
+        {
+            RetainedBindings = [new(Guid.NewGuid(), removed.ManagedIdentity, Guid.NewGuid(), "binding", 1, "{}")]
+        };
+        var invalid = new DurableOperationGraph([], baseline: graph.Baseline).WithWorkloadUpdate(new WorkloadUpdateInventory(malformed));
+        Assert.Equal(WorkloadPlanDescriptionStatus.Unavailable, (await description.ExecuteAsync(inputs, invalid, default)).Status);
+    }
+
+    [Fact]
+    public async Task Release_comparison_requires_exact_membership_and_preserves_every_shared_subject()
+    {
+        var installed = InternalDeploymentPlacementTests.Contexts(false, serviceOnApi: true);
+        var api = InternalDeploymentAction.Resolve(installed[0]);
+        var original = installed[0] with
+        {
+            RetainedAdoption = new("api", "main", Guid.Parse(api.Provider.Instance.ToString()), 1, api.Placement.Declaration.Namespace,
+                [new("deployment", AdoptionObjectAction.Create), new("service:primary", AdoptionObjectAction.Create)])
+        };
+        var created = DeploymentIntents.PrepareWithSelection(InternalDeploymentAction.Resolve(original), Guid.Parse(original.Key.DeploymentId.ToString()),
+            original.ManagedIdentity, original.Key.Generation.Value, original.Marker, null, null, null, retainedDependencies: true);
+        var receipt = Receipt(created);
+        DurablePlanningInputs Change(bool child, bool changeContainer = false) => Target(original, root =>
+        {
+            var components = root["spec"]!["components"]!.AsObject();
+            if (child)
+                components["api"]!["workloads"]!["new"] = components["worker"]!["workloads"]!["main"]!.DeepClone();
+            else components["consumer"] = components["worker"]!.DeepClone();
+            components.Remove("worker");
+            Properties(root)["image"]!["members"]!["reference"] = Value("registry.example/app:v2");
+            if (changeContainer) Properties(root)["containerName"] = Value("different");
+        }, rebuildProviders: true);
+        DeploymentImageUpdateDocument Capture(InternalActionContext before, DurablePlanningInputs target) =>
+            DeploymentImageUpdate.Capture(before, target, "v2", DeploymentIntents.Encode(created), DeploymentIntents.Encode(receipt));
+
+        var next = Change(false);
+        InternalActionContext Scoped(DurablePlanningInputs target)
+        {
+            var before = original.Inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>();
+            var after = target.Providers.Entries.Keys.OfType<ProviderInput.Workload>();
+            return original with { ReleaseComposition = WorkloadComposition.Compare(before, before, after, after) };
+        }
+        Assert.Throws<WorkloadUpdateRefusedException>(() => Capture(original, next));
+        var verified = Scoped(next);
+        var update = Capture(verified, next);
+        Assert.Equal("ImageChanged", update.Classification);
+        Assert.Equal("registry.example/app:v2", update.TargetImage);
+        await VerifyMixedReview(installed, next, update);
+        Assert.False(WorkloadUpdateInputs.Same(original.Inputs, next));
+        Assert.Throws<WorkloadUpdateRefusedException>(() => Capture(verified, Change(false, true)));
+        var child = Change(true);
+        Assert.Throws<WorkloadUpdateRefusedException>(() => Capture(verified, child));
+        Assert.Equal("ImageChanged", Capture(Scoped(child), child).Classification);
+        Assert.Throws<WorkloadUpdateRefusedException>(() => Capture(Scoped(child), Change(true, true)));
+
+        // A shared sibling still owns its placement and its own independent update.
+        DurablePlanningInputs Alongside(bool invalidSibling) => Target(original, root =>
+        {
+            var components = root["spec"]!["components"]!.AsObject();
+            components["consumer"] = components["worker"]!.DeepClone();
+            var sibling = components["worker"]!["workloads"]!["main"]!["properties"]!["members"]!;
+            sibling["image"]!["members"]!["reference"] = Value("registry.example/worker:v2");
+            if (invalidSibling) sibling["containerName"] = Value("different");
+        }, rebuildProviders: true);
+        var alongside = Alongside(false);
+        var shared = Scoped(alongside);
+        Assert.Equal("UnchangedImage", Capture(shared, alongside).Classification);
+        Assert.Throws<WorkloadUpdateRefusedException>(() => Capture(shared, Alongside(true)));
+        var peer = Assert.Single(shared.ReleaseComposition!.Shared, item => item != original.Subject);
+        var entries = alongside.Providers.Entries.Values.Select(entry => entry.Input == peer
+            ? entry with { Placement = InternalPlacementInput.Encode(Guid.NewGuid(), InternalPlacementInput.Decode(entry.Placement!).Declaration) }
+            : entry);
+        var drift = alongside with { Providers = new(alongside.Providers.Declaration, alongside.Environment, entries) };
+        Assert.False(WorkloadUpdateInputs.SameReleaseSettings(shared, drift));
+        Assert.Throws<InvalidDataException>(() => Capture(shared, drift));
+
+        var configured = InternalDeploymentPlacementTests.Contexts(false, configured: true)[0];
+        var documentEdit = Target(configured, root =>
+        {
+            var components = root["spec"]!["components"]!.AsObject();
+            components["consumer"] = components["worker"]!.DeepClone();
+            components["api"]!["documents"]!["settings"]!["template"]!["members"]!["feature"] = Value("changed");
+        }, rebuildProviders: true);
+        Assert.False(WorkloadUpdateInputs.SameReleaseSettings(configured with { ReleaseComposition = shared.ReleaseComposition }, documentEdit));
+    }
+
+    [Fact]
     public void Ordinary_label_update_is_admitted_but_an_explicit_different_selector_has_a_specific_refusal()
     {
         var original = InternalDeploymentPlacementTests.Contexts(false)[0];

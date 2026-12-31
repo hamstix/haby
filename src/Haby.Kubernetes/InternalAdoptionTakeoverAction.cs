@@ -40,6 +40,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
     public string AdoptionEffectRole => role;
     public int CompanionObservationCalls(InternalActionContext context) => 12 + (context.CompanionUpdate?.Dependencies?.Length ?? 0);
 
+    public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+        KubernetesRemovalReview.Companion(role, origin, intent, receipt);
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(InternalDeploymentAction.Resolve(context));
 
     public string Prepare(InternalActionContext context)
@@ -140,6 +142,12 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
         var member = intent.Members.Single(x => x.Component == subject.Component.Value && x.Workload == subject.Id.Value);
         var baseline = KubernetesAdoptionObjects.Decode(frozen);
         var workload = InternalDeploymentAction.Resolve(context);
+        return ValidateProof(workload, member, baseline, context.Provider);
+    }
+
+    internal static KubernetesAdoptionProof ValidateProof(EffectiveWorkload workload, WorkloadAdoptionMember member,
+        KubernetesAdoptionProof baseline, ExactProviderResolution provider)
+    {
         var replacing = member.Objects.Any(item => item.Action == AdoptionObjectAction.Replace);
         KubernetesAdoptionPlanning.ValidateRequest(workload, member, replacement: replacing);
         if (replacing != (baseline.Replacement is not null) ||
@@ -150,8 +158,8 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
             throw new InvalidDataException("Frozen replacement identity unavailable.");
         if (baseline.Component != member.Component || baseline.Workload != member.Workload ||
             baseline.Namespace != member.Scope || baseline.Placement != workload.Placement.Declaration.Reference.Name.Value ||
-            baseline.PlacementRevision != workload.Placement.Declaration.Reference.Revision || baseline.Provider != new KubernetesBinding(context.Provider.Environment.ToString(),
-                context.Provider.Instance.ToString(), context.Provider.Configuration.Value, context.Provider.Implementation.Value))
+            baseline.PlacementRevision != workload.Placement.Declaration.Reference.Revision || baseline.Provider != new KubernetesBinding(provider.Environment.ToString(),
+                provider.Instance.ToString(), provider.Configuration.Value, provider.Implementation.Value))
             throw new InvalidDataException("Frozen adoption scope differs.");
         var deployment = workload.Objects.Single(x => x.Kind == "Deployment");
         if (baseline.Objects.Length != workload.Objects.Length || workload.Objects.Any(item =>
@@ -181,28 +189,33 @@ internal sealed class InternalAdoptionTakeoverAction(ISecretStore secrets, strin
         try
         {
             var result = JsonSerializer.Deserialize(receipt, AdoptionTakeoverJson.Default.AdoptionTakeoverReceipt);
-            if (result?.Intent.Lifecycle is { } lifecycle)
-                return Validate(context, payload) && JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
-                    result.Uid is { Length: > 0 and <= 128 } && (lifecycle.Target.Uid is null || lifecycle.Target.Uid == result.Uid) &&
-                    result.Retired == (lifecycle.Action == NamedNetworkAction.Retire) &&
-                    (result.Retired || role == "ingress" ? result.Network is null : result.Network is { } network &&
-                        KubernetesAdoptionPlanning.ValidNetwork(network, lifecycle.Proof.NamedServices!.Single(item => item.Role == lifecycle.Target.Role).Service.Addresses is ["None"]) &&
-                        network.Ports.SequenceEqual(lifecycle.Proof.NamedServices!.Single(item => item.Role == lifecycle.Target.Role).Service.Ports)) &&
-                    result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
-            if (result?.Intent.ServiceUpdate is { } update)
-                return Validate(context, payload) && JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
-                    result.Uid == update.Uid && result.Network is { } network && KubernetesAdoptionObjects.SameNetwork(network, update.Target) &&
-                    result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
-            return result is not null && Validate(context, payload) &&
-                JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
-                result.Uid is { Length: > 0 and <= 128 } &&
-                (result.Intent.Baseline.Objects.Single(x => x.Role == result.Intent.Role) is { } target) &&
-                (target.Action == AdoptionObjectAction.Create || target.Uid == result.Uid) &&
-                (role == "ingress" ? result.Network is null : result.Network is not null) &&
-                NamedNetworkReceiptMatches(result) &&
-                result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
+            return Validate(context, payload) && ReceiptMatches(role, result, payload, observation);
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException or JsonException) { return false; }
+    }
+
+    internal static bool ReceiptMatches(string role, AdoptionTakeoverReceipt? result, string payload, bool observation)
+    {
+        if (result?.Intent.Lifecycle is { } lifecycle)
+            return JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
+                result.Uid is { Length: > 0 and <= 128 } && (lifecycle.Target.Uid is null || lifecycle.Target.Uid == result.Uid) &&
+                result.Retired == (lifecycle.Action == NamedNetworkAction.Retire) &&
+                (result.Retired || role == "ingress" ? result.Network is null : result.Network is { } network &&
+                    KubernetesAdoptionPlanning.ValidNetwork(network, lifecycle.Proof.NamedServices!.Single(item => item.Role == lifecycle.Target.Role).Service.Addresses is ["None"]) &&
+                    network.Ports.SequenceEqual(lifecycle.Proof.NamedServices!.Single(item => item.Role == lifecycle.Target.Role).Service.Ports)) &&
+                result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
+        if (result?.Intent.ServiceUpdate is { } update)
+            return JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
+                result.Uid == update.Uid && result.Network is { } network && KubernetesAdoptionObjects.SameNetwork(network, update.Target) &&
+                result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
+        return result is not null &&
+            JsonSerializer.Serialize(result.Intent, AdoptionTakeoverJson.Default.AdoptionTakeoverIntent) == payload &&
+            result.Uid is { Length: > 0 and <= 128 } &&
+            (result.Intent.Baseline.Objects.Single(x => x.Role == result.Intent.Role) is { } target) &&
+            (target.Action == AdoptionObjectAction.Create || target.Uid == result.Uid) &&
+            (role == "ingress" ? result.Network is null : result.Network is not null) &&
+            NamedNetworkReceiptMatches(result) &&
+            result.Source == (observation ? ConfirmationSource.Observation : ConfirmationSource.Response);
     }
 
     private static bool NamedNetworkReceiptMatches(AdoptionTakeoverReceipt result)

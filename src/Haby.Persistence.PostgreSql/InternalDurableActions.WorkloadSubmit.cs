@@ -24,6 +24,7 @@ internal sealed partial class InternalDurableActions
         {
             await DurableAggregateCompletion.LockAsync(db, submission.Source.DeploymentId, token);
             var source = await submission.RequireSourceAsync(db, token);
+            await WorkloadSubmitInvocation.RequireReleaseExecutionAsync(db, source, submission.Graph, token);
             var prepared = await ReadOrPrepareIntentAsync(db, source, submission.ResourceProof, key, subject, action, request, actor, token, submission, actionMember);
             if (prepared.Operation is null)
             {
@@ -121,9 +122,11 @@ internal sealed partial class InternalDurableActions
         DeploymentGenerationRow source, WorkloadSubmitInvocation submission, ProviderInput.Workload subject, string role,
         CancellationToken token, SubmitDependencySource? dependencySource)
     {
-        var roster = (dependencySource?.Graph ?? submission.Graph).Acquisitions.WorkloadDependencies ?? throw new InvalidDataException("Adoption roster missing.");
+        var graph = dependencySource?.Graph ?? submission.Graph;
+        var addition = ReleaseDependencies.For(graph.WorkloadUpdate?.Document.Release, subject);
+        var roster = addition?.Local ?? graph.Acquisitions.WorkloadDependencies ?? throw new InvalidDataException("Adoption roster missing.");
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var member in roster.Members)
+        foreach (var member in addition?.Cohort ?? roster.Members)
         {
             var owner = new ProviderInput.Workload(ManifestLocalId.Create(member.Component), ManifestLocalId.Create(member.Workload));
             foreach (var dependency in member.Objects.Where(item => item.Action == AdoptionObjectAction.Adopt && WorkloadAdoptionAction.IsDependency(item.Role)))
@@ -200,9 +203,17 @@ internal sealed partial class InternalDurableActions
         RequireActionIntent(intent, source, submission.ResourceProof.Id);
         var exact = await ContextAsync(db, source, key, Subject(intent), intent.ActionContract, intent.Marker, intent.ManagedIdentity,
             token, joinFrozen: true, submission: submission, actionMember: intent.ActionMember);
-        if (exact.Context.Subject is not ProviderInput.Workload workload ||
-            (await ManagedAsync(db, source, workload, exact.Context, exact.Handler, false, token)).Id != intent.ManagedIdentity)
+        if (exact.Context.Subject is not ProviderInput.Workload workload)
+            throw new InvalidDataException("Workload Submit intent requires a Workload.");
+        var stable = await ManagedAsync(db, source, workload, exact.Context, exact.Handler, false, token);
+        if (stable.Id != intent.ManagedIdentity)
             throw new InvalidDataException("Workload Submit intent lost its exact managed identity.");
+        if (submission.Graph.WorkloadUpdate?.Document.Release?.Addition(workload) is { } addition)
+        {
+            var frozen = submission.Inputs.Providers.Entries[workload].Placement ?? throw new InvalidDataException("Addition placement unavailable.");
+            RequireAdditionAdmission(source, submission.ResourceProof.Id, addition, workload,
+                InternalPlacementInput.Decode(frozen).Id, stable, intent, state);
+        }
         RequireActionContract(intent, exact.Context, exact.Handler);
         return new(intent, state, exact.Context, exact.Handler);
     }
@@ -231,6 +242,13 @@ internal sealed partial class InternalDurableActions
         var source = await submission.RequireSourceAsync(db, token);
         var intent = dispatched.Intent;
         var captured = dispatched.Context;
+        if (dispatched.Handler is IInternalDeletionHandler deletion)
+        {
+            var pending = await ReadPendingDeletionAsync(db, source, token) ??
+                throw new InvalidDataException("Release deletion no longer pending.");
+            RequireSameWithdrawal(new(captured, deletion, intent.Payload, dispatched.Operation, intent), pending);
+            return dispatched with { Context = pending.Context };
+        }
         var (current, handler) = await ReadActionContextPinsAsync(db, source, captured.Key, Subject(intent), intent.ActionContract,
             intent.Marker, intent.ManagedIdentity, submission.Inputs, submission.Graph, token, joinFrozen: true, requireInstallation: true, actionMember: intent.ActionMember);
         if (captured.ActionMember != intent.ActionMember || !WorkloadCompanionUpdate.Same(current.CompanionUpdate, captured.CompanionUpdate) || !ReferenceEquals(handler, dispatched.Handler) || current.Subject is not ProviderInput.Workload workload ||
@@ -259,6 +277,7 @@ internal sealed partial class InternalDurableActions
         await using var db = await contexts.CreateDbContextAsync(token);
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         await DurableAggregateCompletion.LockAsync(db, submission.Source.DeploymentId, token);
+        await WorkloadSubmitInvocation.RequireReleaseExecutionAsync(db, submission.Source, submission.Graph, token);
         var intent = await db.ActionIntents.AsNoTracking().SingleAsync(row => row.DeploymentId == dispatched.Intent.DeploymentId &&
             row.Generation == key.Generation.Value && row.OperationId == key.OperationId.Value, token);
         var current = await ReadActionStateAsync(db, key, token);

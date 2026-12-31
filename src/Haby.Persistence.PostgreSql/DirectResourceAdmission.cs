@@ -159,7 +159,7 @@ internal sealed record DirectResourceAdmission(ResourceManagementRow Management,
             row.EnvironmentRecordId == owner.EnvironmentRecordId && row.ApplicationRecordId == owner.ApplicationRecordId &&
             row.Presence == nameof(DesiredPresence.Present));
 
-    private static async Task<bool> IsAcceptedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
+    internal static async Task<bool> IsAcceptedAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
         DurablePlanningInputs inputs, DurableOperationGraph graph, CancellationToken token)
     {
         var accepted = await (from plan in db.DurablePlans.AsNoTracking()
@@ -187,7 +187,7 @@ internal sealed record DirectResourceAdmission(ResourceManagementRow Management,
         else stored = await DurableAggregateCompletion.ReadStoredCheckpointAsync(db, source, token);
         if (stored is not { } ready) return null;
         AppliedMemberFacts.AppliedRoster? roster = null;
-        if (source.InternalEffects && inputs.Providers.Entries.Keys.Any(input => input is ProviderInput.Workload))
+        if (source.InternalEffects)
         {
             try { roster = await AppliedMemberFacts.ReadRosterAsync(db, source, token); }
             catch (InvalidDataException) { return null; }
@@ -252,11 +252,12 @@ internal sealed record DirectResourceAdmission(ResourceManagementRow Management,
                 !resource.Retained && !resource.Reintroduced))) return null;
         return new(source, exact.Proof);
     }
-    private static AppliedResourceState? ReadCompletedState(DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph,
+    internal static AppliedResourceState? ReadCompletedState(DeploymentGenerationRow source, DurablePlanningInputs inputs, DurableOperationGraph graph,
         (GenerationStageCheckpointRow Row, ResourcesReadyCheckpoint Proof) ready, AppliedMemberFacts.AppliedRoster? roster)
     {
         InitialCompletionProof? completion = null;
-        if (source.InternalEffects && inputs.Providers.Entries.Keys.Any(input => input is ProviderInput.Workload))
+        // A release removing the last Workload still requires its protected empty roster.
+        if (source.InternalEffects)
         {
             if (roster is null) return null;
             var anchor = roster.Anchor;
@@ -328,7 +329,7 @@ internal sealed record DirectResourceAdmission(ResourceManagementRow Management,
                         : DurableAggregateCompletion.ReadStoredCheckpoint(source, rows.Where(row => row.Stage == ResourcesReadyCheckpoint.Stage).ToArray());
                 if (ready is null) throw new InvalidDataException("Selected Applied Resource completion unavailable.");
                 AppliedMemberFacts.AppliedRoster? roster = null;
-                if (source.InternalEffects && inputs.Providers.Entries.Keys.Any(input => input is ProviderInput.Workload))
+                if (source.InternalEffects)
                 {
                     var anchor = rows.SingleOrDefault(row => row.Stage == InitialRetirementCompletion.Stage)
                         ?? throw new InvalidDataException("Selected Applied completion unavailable.");

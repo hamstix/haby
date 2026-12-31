@@ -19,7 +19,8 @@ public sealed partial class CliLoopbackTests
         public override Task<WorkloadSubmissionReply> SubmitGeneration(GenerationRequest request, ServerCallContext context)
         {
             Interlocked.Increment(ref Calls);
-            Assert.Equal("exact-deployment", request.DeploymentId); Assert.Equal(7, request.Generation);
+            Assert.Equal("exact-deployment", request.DeploymentId);
+            Assert.InRange(request.Generation, 7, 10);
             var reply = new WorkloadSubmissionReply
             {
                 Outcome = "submitted",
@@ -45,6 +46,15 @@ public sealed partial class CliLoopbackTests
                 Submission = "confirmed",
                 RuntimeAuthority = "revoked"
             });
+            if (request.Generation > 7)
+            {
+                reply.Progress.RemovedWorkloads = 1;
+                reply.Progress.Members.Clear();
+                reply.Progress.Total = reply.Progress.Completed = 0;
+                reply.Progress.DesiredGeneration = request.Generation;
+                if (request.Generation == 9) reply.Progress.DeploymentId = "other-deployment";
+                if (request.Generation == 10) reply.Progress.Generation--;
+            }
             return Task.FromResult(reply);
         }
         public override Task<GenerationExecutionReply> ExecuteGeneration(GenerationRequest request, ServerCallContext context) =>
@@ -69,6 +79,20 @@ public sealed partial class CliLoopbackTests
                 var before = SubmissionRegistry.Calls;
                 Assert.Equal(0, await cli.RunAsync(arguments)); Assert.Equal(1, SubmissionRegistry.Calls - before);
                 Assert.Contains("submitted", output.ToString()); Assert.Contains("revoked", output.ToString()); Assert.Equal("", error.ToString());
+                Assert.DoesNotContain("removedWorkloads", output.ToString());
+                foreach (var generation in new[] { "8", "9", "10" })
+                {
+                    using var response = new StringWriter();
+                    using var diagnostic = new StringWriter();
+                    var submit = new CliApplication(new FixedEndpoint(endpoint), new GrpcRegistryClientFactory(), response, diagnostic);
+                    var attempts = SubmissionRegistry.Calls;
+                    var result = await submit.RunAsync(["deployment", "generation", "submit", "exact-deployment", generation,
+                        "--config", config, "-o", format]);
+                    Assert.Equal(1, SubmissionRegistry.Calls - attempts);
+                    Assert.Equal(generation == "8" ? CliApplication.Success : CliApplication.UsageError, result);
+                    if (generation == "8") Assert.Contains(format == "json" ? "removedWorkloads" : "Planned Workload removals: 1", response.ToString());
+                    else Assert.DoesNotContain("submitted", response.ToString());
+                }
                 if (binary is null) continue;
                 var start = new ProcessStartInfo(binary) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (var argument in arguments) start.ArgumentList.Add(argument);

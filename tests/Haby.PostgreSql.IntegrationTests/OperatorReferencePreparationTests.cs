@@ -8,12 +8,14 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using Haby.Configuration.Contracts;
 using Haby.Application;
+using Haby.Kubernetes;
 using Haby.Persistence.PostgreSql;
 using Haby.Operator.Contracts;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -224,7 +226,26 @@ public sealed partial class OperatorHostIntegrationTests
 public sealed partial class SharedReferenceDeliveryTests
 {
     [Fact]
-    public async Task Public_managed_Workload_can_plan_removing_one_of_two_References()
+    public Task Public_managed_Workload_can_plan_removing_one_of_two_References() =>
+        CheckReferenceChangesAsync(addComponents: false);
+
+    [Fact]
+    public Task Public_release_adds_components_with_Reference_retirement_and_reintroduction() =>
+        CheckReferenceChangesAsync(addComponents: true);
+
+    [Fact]
+    public Task Public_release_changes_References_without_a_shared_Workload() =>
+        CheckReferenceChangesAsync(addComponents: false, replace: true);
+
+    [Fact]
+    public Task Public_last_release_detaches_a_Reference_before_fresh_return() =>
+        CheckReferenceChangesAsync(addComponents: false, replace: true, empty: true);
+
+    [Fact]
+    public Task Public_last_release_detaches_all_References_before_fresh_return() =>
+        CheckReferenceChangesAsync(addComponents: false, replace: true, empty: true, detachAll: true);
+
+    private async Task CheckReferenceChangesAsync(bool addComponents, bool replace = false, bool empty = false, bool detachAll = false)
     {
         var scenario = await Database();
         var baseline = await Confirm(scenario);
@@ -236,7 +257,7 @@ public sealed partial class SharedReferenceDeliveryTests
         await using (var setup = Services(scenario.Connection, scenario.Boundary))
             await PostgreSqlPairImportTests.ArrangeWorkloadProvider(setup, scenario.Environment, planning);
 
-        var workload = DurableDeploymentPlanningTests.ImportedWorkloadHandlers();
+        var workload = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: addComponents || replace, distinctAccounts: replace);
         var retirementReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
         var reacquisitionReads = new DurableDeploymentPlanningTests.SupersededGenerationReads();
         async Task<Microsoft.AspNetCore.Builder.WebApplication> StartHostAsync() => await DeliveryHost(scenario, null, configure: services =>
@@ -248,7 +269,8 @@ public sealed partial class SharedReferenceDeliveryTests
                 provider.GetServices<IProviderConfigurationCodec>(), provider.GetServices<IExternalOperationOutputContract>(),
                 provider.GetRequiredService<DurableActionAdmission>(), provider.GetRequiredService<DurableOperationSerialization>(),
                 provider.GetRequiredService<TimeProvider>(), configurationPreparation: provider.GetRequiredService<InternalWorkloadConfiguration>(),
-                reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>()));
+                reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>(),
+                deletionRegistrations: provider.GetServices<IInternalDeletionHandler>()));
         });
         await using var host = await StartHostAsync();
         var database = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
@@ -292,6 +314,16 @@ public sealed partial class SharedReferenceDeliveryTests
         Assert.True(ready.RetirementCompleted);
         Assert.Equal(generation.Generation, ready.AppliedGeneration);
 
+        void AddComponent(string name)
+        {
+            if (!addComponents) return;
+            planning.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/reference-consumer-" + name + "-main");
+            spec["components"]![name] = JsonNode.Parse("""
+                {"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/peer:v1"}}}}}
+                """u8);
+        }
+
+        AddComponent("consumer");
         envelope["applicationVersion"] = "remove-right";
         Assert.True(spec["resources"]!.AsObject().Remove("right"));
         worker["bindings"]!["service"]!["target"]!["resourceRef"] = "left";
@@ -300,11 +332,211 @@ public sealed partial class SharedReferenceDeliveryTests
         Assert.Equal(2, originalAssociations.Count);
         var oldTarget = await RuntimeTargetAsync(generation.Generation);
         await DeliverAsync(oldTarget);
+        var deployed = worker["workloads"]!.DeepClone();
+        var api = spec["components"]!["api"]!;
+        if (replace)
+        {
+            Assert.True(worker.AsObject().Remove("workloads"));
+            if (!empty)
+            {
+                api["workloads"] = deployed.DeepClone();
+                planning.ExpectMissing("/apis/apps/v1/namespaces/test/deployments/reference-consumer-api-main");
+                planning.ExpectMissing("/api/v1/namespaces/test/serviceaccounts/reference-consumer-api-main-runtime");
+            }
+            if (detachAll)
+            {
+                Assert.True(spec.AsObject().Remove("resources"));
+                Assert.True(api.AsObject().Remove("bindings"));
+                Assert.True(worker.AsObject().Remove("bindings"));
+            }
+            await StageAsync();
+        }
         Assert.Equal(PlanningStatus.UnsupportedShape, (await ProposeAsync(generation.Generation)).Status);
         await client.RevokeConfigurationAccessAsync(new() { GrantId = unmanaged.Grant.GrantId });
 
+        if (replace)
+        {
+            var retired = await TransitionAsync(generation.Generation, oldTarget, null);
+            var prior = empty ? null : await RuntimeTargetAsync(retired, "api");
+            if (prior is not null)
+            {
+                await DeliverAsync(prior);
+                await StageAsync();
+                Assert.True(api.AsObject().Remove("workloads"));
+            }
+            envelope["applicationVersion"] = "restore-right";
+            var original = Declaration("reference-consumer")["manifest"]!["spec"]!;
+            var returningInputs = ReferenceInput();
+            if (detachAll)
+            {
+                spec["resources"] = original["resources"]!.DeepClone();
+                api["bindings"] = original["components"]!["api"]!["bindings"]!.DeepClone();
+                worker["bindings"] = original["components"]!["worker"]!["bindings"]!.DeepClone();
+                var left = returningInputs.References.Single().Clone();
+                left.Resource = "left";
+                returningInputs.References.Insert(0, left);
+            }
+            else
+            {
+                spec["resources"]!["right"] = original["resources"]!["right"]!.DeepClone();
+                worker["bindings"]!["service"]!["target"]!["resourceRef"] = "right";
+            }
+            worker["workloads"] = deployed;
+            var returnedGeneration = await TransitionAsync(retired, prior, returningInputs);
+            var fresh = await RuntimeTargetAsync(returnedGeneration);
+            Assert.NotEqual(oldTarget.BindingId, fresh.BindingId);
+            Assert.NotEqual(oldTarget.RevisionId, fresh.RevisionId);
+            await DeliverAsync(fresh);
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(database,
+                Guid.Parse(oldTarget.BindingId), Guid.Parse(oldTarget.RevisionId), default));
+            return;
+        }
+
+        async Task StageAsync()
+        {
+            await using var read = await database.CreateDbContextAsync();
+            var account = RuntimeIdentityCodec.Receipt((await read.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.Role == RuntimeIdentityCodec.Role)).Payload);
+            await DurableDeploymentPlanningTests.StageRemovalAsync(read, planning, account);
+        }
+
+        async Task<long> TransitionAsync(long expected, DeliverRuntimeConfigurationRequest? departing, DirectPlanAcquisitions? input)
+        {
+            var options = api["bindings"]?["service"]?["options"];
+            var version = envelope["applicationVersion"]!.GetValue<string>();
+            envelope["applicationVersion"] = version + "-drift";
+            if (detachAll) api["displayName"] = "Changed";
+            else options!["consumer"] = 1;
+            var writes = workload.CreateWrites();
+            Assert.Equal(PlanningStatus.UnsupportedShape, (await ProposeAsync(expected, input)).Status);
+            Assert.Equal(writes, workload.CreateWrites());
+            Assert.Equal(0, workload.UpdateWrites());
+            planning.AssertWithdrawal();
+            envelope["applicationVersion"] = version;
+            if (detachAll) Assert.True(api.AsObject().Remove("displayName"));
+            else options!["consumer"] = 0;
+            var proposal = await ProposeAsync(expected, input);
+            Assert.Equal(PlanningStatus.Planned, proposal.Status);
+            var plan = proposal.Plan;
+            Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
+            var creating = input is not null || !empty;
+            Assert.Equal((creating ? 1 : 0) + (departing is null ? 0 : 1), plan.WorkloadDescription.Items.Count);
+            Assert.Equal(creating ? 1 : 0, plan.WorkloadDescription.Items.Count(x => x.Release.Action == WorkloadReleaseAction.Create));
+            Assert.Equal(departing is null ? 0 : 1, plan.WorkloadDescription.Items.Count(x => x.Release.Action == WorkloadReleaseAction.Delete));
+            if (detachAll) Assert.Empty(plan.ReusedResources);
+            else Assert.Equal("left", Assert.Single(plan.ReusedResources).ResourceId);
+            if (input is null)
+            {
+                Assert.Equal(detachAll ? 2 : 1, plan.RetiringReferences.Count);
+                foreach (var item in plan.RetiringReferences)
+                    Assert.Equal(originalAssociations[item.ResourceId].ToString(), item.ManagementId);
+                Assert.Contains(plan.RetiringReferences, item => item.ResourceId == "right");
+                Assert.Empty(plan.Operations);
+            }
+            else
+            {
+                Assert.Empty(plan.RetiringReferences);
+                Assert.Equal(input.References.Count, plan.Operations.Count);
+            }
+            var acceptedPlan = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
+            Assert.Equal(CommitStatus.Committed, acceptedPlan.Status);
+            Assert.Equal(plan.WorkloadDescription, acceptedPlan.DesiredGeneration.WorkloadDescription);
+            Assert.Equal(acceptedPlan.Commit, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Commit);
+            var request = new GenerationRequest { DeploymentId = generation.DeploymentId, Generation = expected + 1 };
+            if (detachAll)
+            {
+                await using var catalog = await database.CreateDbContextAsync();
+                await using var snapshot = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                var desired = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == request.Generation);
+                var accepted = DurableOperationGraphCodec.Decode(desired.GraphJson);
+                if (input is not null)
+                {
+                    var currentHeads = await catalog.CurrentResourceManagement.AsNoTracking().ToArrayAsync();
+                    Assert.Equal(2, currentHeads.Length);
+                    var owner = await catalog.ApplicationDeployments.AsNoTracking().SingleAsync();
+                    var returning = accepted.WorkloadUpdate!.Document.ReferenceReintroductions!;
+                    Assert.Equal(2, returning.Length);
+                    foreach (var item in returning)
+                    {
+                        var head = Assert.Single(currentHeads, row => row.Resource == item.Resource);
+                        Assert.NotEqual(item.Association, head.Id);
+                        Assert.Equal(desired.Generation, head.SourceGeneration);
+                        var closed = await catalog.ResourceManagement.AsNoTracking().SingleAsync(row => row.Id == item.Association);
+                        Assert.Equal(owner.AppliedGeneration, closed.RetirementGeneration);
+                        Assert.Equal(item, await ReferenceRetirementAuthority.CompletedRetirementAsync(catalog, closed, expected, default));
+                        closed.RetirementCheckpointHash = null;
+                        Assert.Null(await ReferenceRetirementAuthority.CompletedRetirementAsync(catalog, closed, expected, default));
+                    }
+                }
+                Assert.True(await ResourceContinuity.ValidateAsync(catalog, desired.DeploymentId, accepted, default));
+                var inventory = accepted.WorkloadUpdate!.Document;
+                var originals = inventory.ReferenceRetirements ?? inventory.ReferenceReintroductions!;
+                Assert.Equal(2, originals.Length);
+                var substituted = originals.Select((item, index) => item with { Association = originals[1 - index].Association }).ToArray();
+                var altered = input is null ? inventory with { ReferenceRetirements = substituted } :
+                    inventory with { ReferenceReintroductions = substituted };
+                var swapped = new DurableOperationGraph(accepted.Nodes, accepted.ReusedResources, accepted.Baseline)
+                    { Acquisitions = accepted.Acquisitions, ObservationGroups = accepted.ObservationGroups }
+                    .WithWorkloadUpdate(new WorkloadUpdateInventory(altered));
+                Assert.False(await ResourceContinuity.ValidateAsync(catalog, desired.DeploymentId, swapped, default));
+            }
+            var reads = scenario.Boundary.Observations;
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(request)).Status);
+            Assert.Equal(reads + (input?.References.Count ?? 0), scenario.Boundary.Observations);
+            planning.AssertWithdrawal();
+            planning.AcceptWithdrawal = departing is not null;
+            var result = await client.SubmitGenerationAsync(request);
+            Assert.True(result.Outcome == "submitted", $"{result.Outcome}/{result.Stage}/{result.Reason}");
+            if (departing is not null) await DeliverAsync(departing);
+            if (input is null)
+                Assert.Equal(originalAssociations.OrderBy(item => item.Key), (await AssociationsAsync()).OrderBy(item => item.Key));
+            await using var resumed = await StartHostAsync();
+            using var next = GrpcChannel.ForAddress(resumed.Urls.Single());
+            var operating = OperatorTestCredentials.Client(next);
+            var wait = new GenerationWaitRequest
+            {
+                DeploymentId = request.DeploymentId, Generation = request.Generation,
+                RequestId = input is null ? "detach" : "reattach", Settings = new() { MaximumRounds = 1 }
+            };
+            var observed = await operating.WaitGenerationAsync(wait);
+            Assert.True(observed.CurrentApplied && observed.RetirementCompleted);
+            var repeated = await operating.WaitGenerationAsync(wait);
+            Assert.True(repeated.Replayed && repeated.OriginalRequestApplied && !repeated.CurrentApplied);
+            Assert.Equal(observed.RetirementId, repeated.RetirementId);
+            var current = await AssociationsAsync();
+            if (detachAll)
+            {
+                if (input is null) Assert.Empty(current);
+                else Assert.NotEqual(originalAssociations["left"], current["left"]);
+            }
+            else Assert.Equal(originalAssociations["left"], current["left"]);
+            if (input is null) Assert.Equal(detachAll ? 0 : 1, current.Count);
+            else Assert.NotEqual(originalAssociations["right"], current["right"]);
+            if (departing is not null)
+            {
+                var name = input is null ? "worker" : "api";
+                planning.NextWithdrawal("/apis/apps/v1/namespaces/test/deployments/reference-consumer-" + name + "-main",
+                    "/api/v1/namespaces/test/serviceaccounts/reference-consumer-" + name + "-main-runtime");
+                Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(database,
+                    Guid.Parse(departing.BindingId), Guid.Parse(departing.RevisionId), default));
+            }
+            Assert.Equal(writes + (creating ? 1 : 0), workload.CreateWrites());
+            Assert.Equal(0, workload.UpdateWrites());
+            Assert.Equal(reads + (input?.References.Count ?? 0), scenario.Boundary.Observations);
+            return request.Generation;
+        }
+
         var removal = await ProposeAsync(generation.Generation, audit: retirementReads, measuredDeployment: generation.DeploymentId);
         Assert.Equal(PlanningStatus.Planned, removal.Status);
+        if (addComponents)
+        {
+            Assert.Equal(new[] { WorkloadReleaseAction.Create, WorkloadReleaseAction.Update },
+                removal.Plan.WorkloadDescription.Items.Select(item => item.Release.Action));
+            Assert.Equal(1, workload.CreateWrites());
+            Assert.Equal(0, workload.UpdateWrites());
+            Assert.Equal(originalAssociations["right"], (await AssociationsAsync())["right"]);
+            await DeliverAsync(oldTarget);
+        }
         var retirement = Assert.Single(removal.Plan.RetiringReferences);
         Assert.Equal("right", retirement.ResourceId);
         Assert.Equal(originalAssociations["right"].ToString(), retirement.ManagementId);
@@ -312,6 +544,7 @@ public sealed partial class SharedReferenceDeliveryTests
         Assert.Empty(removal.Plan.Operations);
         var accepted = await client.CommitPlanAsync(new() { PlanId = removal.Plan.PlanId });
         Assert.Equal(CommitStatus.Committed, accepted.Status);
+        if (addComponents) Assert.Equal(removal.Plan.WorkloadDescription, accepted.DesiredGeneration.WorkloadDescription);
         var target = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = accepted.Commit.Generation };
         await DeliverAsync(oldTarget);
         Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(target)).Status);
@@ -320,7 +553,8 @@ public sealed partial class SharedReferenceDeliveryTests
         workload.SetProgressDeadlineExceeded(true);
         var failed = await WaitAsync("failed-rollout");
         Assert.False(failed.CurrentApplied);
-        Assert.Equal("progress-deadline", Assert.Single(failed.Members).Code);
+        Assert.Equal(addComponents ? 2 : 1, failed.Members.Count);
+        Assert.Equal("progress-deadline", Assert.Single(failed.Members, item => item.Subject == "Workload/worker/main").Code);
         await DeliverAsync(oldTarget);
         workload.SetProgressDeadlineExceeded(false);
         workload.SetOldRecipients(1);
@@ -355,6 +589,14 @@ public sealed partial class SharedReferenceDeliveryTests
         var surviving = Assert.Single(await AssociationsAsync());
         Assert.Equal("left", surviving.Key);
         Assert.Equal(originalAssociations["left"], surviving.Value);
+        if (addComponents)
+        {
+            var trust = await restarted.Services.GetRequiredService<IRuntimeIdentityStore>()
+                .ReadAsync(Guid.Parse(oldTarget.BindingId), default);
+            Assert.NotNull(trust);
+            Assert.False(trust.Revoked);
+            Assert.Equal(Guid.Parse(oldTarget.BindingId), trust.Binding);
+        }
         Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(() => DeliverAsync(oldTarget))).StatusCode);
         var currentTarget = await RuntimeTargetAsync(target.Generation);
         Assert.Equal(oldTarget.BindingId, currentTarget.BindingId);
@@ -415,10 +657,11 @@ public sealed partial class SharedReferenceDeliveryTests
             Assert.Equal(peer.Id, (await afterFault.ResourceManagementHeads.AsNoTracking().SingleAsync(row => row.Resource == "left")).Management);
         }
 
+        AddComponent("observer");
         envelope["applicationVersion"] = "restore-right";
         spec["resources"]!["right"] = Declaration("reference-consumer")["manifest"]!["spec"]!["resources"]!["right"]!.DeepClone();
         worker["bindings"]!["service"]!["target"]!["resourceRef"] = "right";
-        var acquisitions = new DirectPlanAcquisitions
+        static DirectPlanAcquisitions ReferenceInput() => new()
         {
             References = { new PlanReference
             {
@@ -427,6 +670,7 @@ public sealed partial class SharedReferenceDeliveryTests
                 SharingRequest = new() { Format = "sample.sharing/v1", Json = """{"Identity":"verified-service"}""" }
             } }
         };
+        var acquisitions = ReferenceInput();
         var proposedAgain = await ProposeAsync(target.Generation, acquisitions, reacquisitionReads, target.DeploymentId);
         Assert.Equal(PlanningStatus.Planned, proposedAgain.Status);
         Assert.Empty(proposedAgain.Plan.RetiringReferences);
@@ -439,6 +683,12 @@ public sealed partial class SharedReferenceDeliveryTests
             client.CommitPlanAsync(new() { PlanId = proposedAgain.Plan.PlanId }).ResponseAsync,
             client.CommitPlanAsync(new() { PlanId = competing.Plan.PlanId }).ResponseAsync);
         var added = Assert.Single(results, reply => reply.Status == CommitStatus.Committed);
+        if (addComponents)
+        {
+            var acceptedPlan = proposedAgain.Plan.PlanId == added.Commit.PlanId ? proposedAgain.Plan : competing.Plan;
+            Assert.Equal(acceptedPlan.WorkloadDescription, added.DesiredGeneration.WorkloadDescription);
+            Assert.Equal(2, workload.CreateWrites());
+        }
         Assert.Single(results, reply => reply.Status == CommitStatus.PlanStale);
         var replay = await client.CommitPlanAsync(new() { PlanId = added.Commit.PlanId });
         Assert.Equal(added.Commit, replay.Commit);
@@ -469,9 +719,75 @@ public sealed partial class SharedReferenceDeliveryTests
         var restoredTarget = await RuntimeTargetAsync(target.Generation);
         Assert.Equal(oldTarget.BindingId, restoredTarget.BindingId);
         Assert.NotEqual(oldTarget.RevisionId, restoredTarget.RevisionId);
+        if (addComponents)
+        {
+            var trust = await reloaded.Services.GetRequiredService<IRuntimeIdentityStore>()
+                .ReadAsync(Guid.Parse(restoredTarget.BindingId), default);
+            Assert.NotNull(trust);
+            Assert.False(trust.Revoked);
+            Assert.Equal(Guid.Parse(oldTarget.BindingId), trust.Binding);
+        }
+        if (addComponents)
+        {
+            await using var catalog = await database.CreateDbContextAsync();
+            var owner = await catalog.ApplicationDeployments.AsNoTracking().SingleAsync(row => row.Id == closed.Deployment);
+            var active = await catalog.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                row.DeploymentId == owner.Id && row.Generation == target.Generation);
+            var graph = DurableOperationGraphCodec.Decode(active.GraphJson);
+            var update = graph.WorkloadUpdate!.Document;
+            Assert.Equal(closure, Assert.Single(update.ReferenceReintroductions!));
+            await using var stable = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            Assert.True(await ResourceContinuity.ValidateReleasedReferenceReintroductionAsync(catalog, owner, graph, default));
+            var displaced = graph.WithWorkloadUpdate(new(update with
+            {
+                ReferenceReintroductions = [closure with { Association = associations["right"] }]
+            }));
+            Assert.False(await ResourceContinuity.ValidateReleasedReferenceReintroductionAsync(catalog, owner, displaced, default));
+            await stable.RollbackAsync();
+
+            // Remove one head at a time under the existing deferred constraints and always roll back.
+            foreach (var id in new[] { associations["right"], associations["left"] })
+            {
+                await using var arrange = await database.CreateDbContextAsync();
+                await using var scope = await arrange.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                Assert.Equal(1, await arrange.Database.ExecuteSqlInterpolatedAsync(
+                    $"DELETE FROM resource_management_heads WHERE management_id = {id}"));
+                var options = new DbContextOptionsBuilder<ManifestCatalogDbContext>().UseNpgsql(arrange.Database.GetDbConnection()).Options;
+                await using var read = new ManifestCatalogDbContext(options);
+                await using var enrolled = await read.Database.UseTransactionAsync(scope.GetDbTransaction());
+                Assert.False(await ResourceContinuity.ValidateReleasedReferenceReintroductionAsync(read, owner, graph, default));
+                await scope.RollbackAsync();
+            }
+            Assert.Equal(associations.OrderBy(pair => pair.Key), (await AssociationsAsync()).OrderBy(pair => pair.Key));
+        }
+        if (addComponents)
+        {
+            var services = reloaded.Services;
+            var id = Guid.Parse(restoredTarget.RevisionId);
+            var metadata = await RuntimePublicationAuthorization.AuthorizeAsync(database, Guid.Parse(restoredTarget.BindingId), id, default);
+            Assert.NotNull(metadata);
+            var store = services.GetRequiredService<IRuntimeConfigurationStore>();
+            var authority = await store.AuthorizeAsync(new(metadata.Binding, metadata.Environment, metadata.ManagedWorkload, metadata.Provider),
+                Haby.Domain.ConfigurationDocumentRevisionId.Parse(restoredTarget.RevisionId), default);
+            Assert.NotNull(authority);
+            var artifact = await store.ReadAsync(authority, default);
+            Assert.NotNull(artifact);
+            var resolution = ConfigurationResolutionPlan.Build(artifact, services.GetRequiredService<ConfigurationRenderingCatalog>(),
+                services.GetServices<IConfigurationResolutionBinding>(), default);
+            var use = Assert.Single(resolution.SharedUses);
+            await using var catalog = await database.CreateDbContextAsync();
+            await using var stable = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            var saved = await catalog.ConfigurationSharedUses.AsNoTracking().SingleAsync(row => row.Document == id);
+            Assert.Equal(associations["right"], saved.Association);
+            Assert.True(await services.GetRequiredService<PostgreSqlExternalOperationOutputs>()
+                .ConfirmStoredSharedDeliveryAsync(catalog, artifact, use, saved, default));
+            Assert.True(await services.GetRequiredService<IConfigurationApplicationAuthorization>()
+                .AuthorizeAsync(artifact, resolution.SharedUses, default));
+        }
         await DeliverAsync(restoredTarget);
         Assert.Equal(StatusCode.PermissionDenied, (await Assert.ThrowsAsync<RpcException>(() => DeliverAsync(oldTarget))).StatusCode);
         Assert.Equal(2, workload.UpdateWrites());
+        if (addComponents) Assert.Equal(3, workload.CreateWrites());
         Assert.Equal(observations + 1, scenario.Boundary.Observations);
         await using var reintroduced = await database.CreateDbContextAsync();
         Assert.Equal(3, (await ClaimsAsync(reintroduced)).Length);
@@ -512,12 +828,12 @@ public sealed partial class SharedReferenceDeliveryTests
             return await read.ResourceManagementHeads.AsNoTracking().ToDictionaryAsync(row => row.Resource, row => row.Management);
         }
 
-        async Task<DeliverRuntimeConfigurationRequest> RuntimeTargetAsync(long ordinal)
+        async Task<DeliverRuntimeConfigurationRequest> RuntimeTargetAsync(long ordinal, string component = "worker")
         {
             await using var read = await database.CreateDbContextAsync();
             return await (from document in read.ConfigurationDocuments.AsNoTracking()
                           join permission in read.RuntimeConfigurationPermissions.AsNoTracking() on document.Id equals permission.RevisionId
-                          where document.Generation == ordinal && document.Component == "worker"
+                          where document.Generation == ordinal && document.Component == component
                           select new DeliverRuntimeConfigurationRequest
                           { BindingId = permission.BindingId.ToString(), RevisionId = document.Id.ToString() }).SingleAsync();
         }

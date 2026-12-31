@@ -17,6 +17,16 @@ internal static partial class InternalGenerationAuthority
     internal static Task<DeploymentGenerationRow> RequireStageAsync(ManifestCatalogDbContext db, DurablePlanCommit accepted, CancellationToken token) =>
         WithConnectionAsync(db, () => RequireCoreAsync(db, accepted, false, token, true), token);
 
+    // Release evidence spans accepted source, Applied roster and independent action
+    // queries. Keep ambient execution locks and never carry this read scope into I/O.
+    internal static async Task<T> WithReleaseSnapshotAsync<T>(ManifestCatalogDbContext db, Func<Task<T>> read,
+        CancellationToken token)
+    {
+        if (db.Database.CurrentTransaction is not null) return await read();
+        await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+        return await read();
+    }
+
     // Linked proof reads share one bounded catalog connection. No transaction or
     // connection scope crosses adapter I/O; nested callers balance their own opens.
     private static async Task<DeploymentGenerationRow> WithConnectionAsync(ManifestCatalogDbContext db,
@@ -129,6 +139,13 @@ internal static partial class InternalGenerationAuthority
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson); graph.ValidateReferences(inputs);
         if (DurableOperationGraphCodec.Fingerprint(inputs, graph) != row.Fingerprint) throw new InvalidDataException("Accepted generation fingerprint mismatch.");
         var update = stage || readOnly ? graph.WorkloadUpdate?.Document : null;
+        // A prior initial identity may be read while its accepted successor adds
+        // Resource heads. Re-read all links together before separating those heads.
+        var priorInitial = readOnly && graph.Retirement is not null && graph.Baseline is null &&
+            owner?.AppliedGeneration == row.Generation && owner.DesiredGeneration == row.Generation + 1;
+        if ((update?.Release is not null || priorInitial) && db.Database.CurrentTransaction is null)
+            return await WithReleaseSnapshotAsync(db, () =>
+                RequireCoreAsync(db, accepted, readOnly, token, stage, referenceHistory, groupProofs), token);
         var retirement = graph.Retirement?.Document;
         if (retirement is null && update is null) throw new InvalidDataException("Frozen stage authority required.");
         var priorApplied = readOnly ? retirement?.ResourceOnly?.Generation ?? update?.Applied?.Generation : owner?.AppliedGeneration;
@@ -167,9 +184,10 @@ internal static partial class InternalGenerationAuthority
             (inheritedImports || direct && (inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Reference) ||
                 inputs.Acquisitions.Resources.All(x => x.Mode == ResourceAcquisitionMode.Provision)));
         var mixed = graph.Baseline is not null && priorApplied is not null && priorApplied == graph.Baseline.Generation &&
-            priorApplied < row.Generation && graph.Nodes.Count == 0 && graph.RetainedResources.Count == 0 &&
-            graph.ReusedResources.Count == inputs.Configuration!.Manifest.Spec.Resources.Count && graph.ReusedResources.Count > 0 &&
-            resourceBaseline;
+            priorApplied < row.Generation && resourceBaseline &&
+            (graph.Nodes.Count == 0 && graph.RetainedResources.Count == 0 &&
+                graph.ReusedResources.Count == inputs.Configuration!.Manifest.Spec.Resources.Count && graph.ReusedResources.Count > 0 ||
+             InternalResourceStage.FirstWorkloadProvision(inputs, graph) && InternalResourceStage.ProvisionedRelease(inputs, graph));
         if ((!initial && !mixed && update is null) || !row.InternalEffects || row.Presence != nameof(DesiredPresence.Present) || owner is null || (readOnly ? owner.DesiredGeneration < row.Generation : owner.DesiredGeneration != row.Generation) ||
             owner.EnvironmentRecordId != row.EnvironmentRecordId || owner.ApplicationRecordId != row.ApplicationRecordId ||
             plan is null || !plan.InternalEffects || plan.EnvironmentRecordId != row.EnvironmentRecordId ||
@@ -182,11 +200,26 @@ internal static partial class InternalGenerationAuthority
             throw new InvalidDataException("Accepted internal authority mismatch.");
         if (update?.SupersededIncomplete is not null)
             await RequireIncompleteBaselineAsync(db, row, owner, graph, update, plan, token, readOnly);
+        else if (readOnly && owner.AppliedGeneration == row.Generation && graph.Nodes.Count > 0 &&
+            InternalResourceStage.ProvisionedRelease(inputs, graph))
+        {
+            if (!await ResourceContinuity.ValidateReleasedProvisionAsync(db, owner, graph, token))
+                throw new InvalidDataException("Current Applied provision differs.");
+        }
+        else if (readOnly && owner.AppliedGeneration == row.Generation &&
+            update is { Release: not null, ReferenceReintroductions.Length: > 0 })
+        {
+            _ = await AppliedMemberFacts.ReadAsync(db, row, token);
+            if (!await ResourceContinuity.ValidateReleasedReferenceReintroductionAsync(db, owner, graph, token))
+                throw new InvalidDataException("Current Applied Reference observation differs.");
+        }
         else if (readOnly && owner.AppliedGeneration == row.Generation && update is not null &&
             (inputs.Providers.Declaration.Spec.Resources.Count == 0 || ResourceContinuity.IsOrdinaryResourceUpdate(graph) || ResourceContinuity.IsCompletedReferenceRetirement(graph)))
         {
             _ = await AppliedMemberFacts.ReadAsync(db, row, token);
-            if (inputs.Providers.Declaration.Spec.Resources.Count != 0 && !await ResourceContinuity.ValidateAsync(db, deployment, graph, token, groupProofs: groupProofs))
+            if ((inputs.Providers.Declaration.Spec.Resources.Count != 0 || graph.RetainedResources.Count != 0 ||
+                    InternalResourceStage.FinalReferenceRetirement(graph)) &&
+                !await ResourceContinuity.ValidateAsync(db, deployment, graph, token, groupProofs: groupProofs))
                 throw new InvalidDataException("Current Applied Resource authority mismatch.");
         }
         else if (update is not null) await RequireUpdateBaselineAsync(db, row, owner, graph, update, token, readOnly, directProtectedUpdate, groupProofs);
@@ -197,7 +230,8 @@ internal static partial class InternalGenerationAuthority
                 inheritedImports ? inputs.Acquisitions.Resources : null, groupProofs) ||
             initial && await db.CurrentResourceManagement.AsNoTracking().AnyAsync(x => x.Environment == row.EnvironmentRecordId && x.Application == row.ApplicationRecordId &&
                 (!initialResources || x.Deployment != row.DeploymentId || x.SourceGeneration != row.Generation ||
-                    !manifest.Spec.Resources.Keys.Select(resource => resource.Value).Contains(x.Resource)), token))
+                    !manifest.Spec.Resources.Keys.Select(resource => resource.Value).Contains(x.Resource)), token) &&
+                (!readOnly || !await PendingProvisionHeadsAsync(db, owner, row, inputs, graph, token)))
             throw new InvalidDataException("Accepted declaration or original Resource provenance mismatch.");
         var pins = await db.InternalPlanInputs.AsNoTracking().Where(x => x.PlanId == row.PlanId).ToArrayAsync(token);
         if (pins.Length != inputs.Providers.Entries.Count || inputs.Providers.Entries.Values.Any(exact =>
@@ -223,6 +257,39 @@ internal static partial class InternalGenerationAuthority
                 throw new InvalidDataException("Empty stage contains undeclared or Resource action evidence.");
         }
         return row;
+    }
+
+    // Commit installs new Resource heads before execution. They may coexist with the
+    // initial Applied cohort only when this exact immediate successor owns every extra.
+    private static async Task<bool> PendingProvisionHeadsAsync(ManifestCatalogDbContext db, ApplicationDeploymentRow owner,
+        DeploymentGenerationRow prior, DurablePlanningInputs previous, DurableOperationGraph priorGraph, CancellationToken token)
+    {
+        if (db.Database.CurrentTransaction is null || owner.AppliedGeneration != prior.Generation ||
+            owner.DesiredGeneration != prior.Generation + 1) return false;
+        var desired = await db.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+            row.DeploymentId == owner.Id && row.Generation == owner.DesiredGeneration, token);
+        var graph = DurableOperationGraphCodec.Decode(desired.GraphJson);
+        var inputs = desired.Inputs();
+        if (graph.WorkloadUpdate?.Document is not { Applied: { } baseline } update ||
+            update.Deployment != owner.Id || update.TargetGeneration != desired.Generation ||
+            graph.Baseline?.Generation != prior.Generation || graph.Baseline.Deployment.ToString() != owner.Id.ToString() ||
+            graph.Baseline.Fingerprint != prior.Fingerprint || graph.Nodes.Count == 0 ||
+            !InternalResourceStage.MatchesProvisionedRelease(previous, priorGraph, inputs, graph) ||
+            !await DirectResourceAdmission.IsAcceptedAsync(db, desired, inputs, graph, token)) return false;
+        var anchor = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.DeploymentId == owner.Id && row.Generation == prior.Generation && row.Stage == InitialRetirementCompletion.Stage, token);
+        if (anchor is null) return false;
+        AppliedMemberFacts.RequirePendingBaseline(owner, prior, anchor, desired, baseline);
+        if (!await ResourceContinuity.ValidateCurrentAdmissionsAsync(db, desired, inputs, graph, token)) return false;
+        var heads = await db.CurrentResourceManagement.AsNoTracking().Where(row =>
+            row.Environment == owner.EnvironmentRecordId && row.Application == owner.ApplicationRecordId)
+            .Select(row => new { row.Deployment, row.SourceGeneration, row.Resource }).Take(513).ToArrayAsync(token);
+        var existing = previous.Providers.Declaration.Spec.Resources.Keys.Select(id => id.Value).ToHashSet(StringComparer.Ordinal);
+        var fresh = graph.Nodes.Select(node => node.ResourceId.Value).ToHashSet(StringComparer.Ordinal);
+        return heads.Length <= 512 && heads.All(row => row.Deployment == owner.Id &&
+            (row.SourceGeneration == prior.Generation && existing.Remove(row.Resource) ||
+             row.SourceGeneration == desired.Generation && fresh.Remove(row.Resource))) &&
+            existing.Count == 0 && fresh.Count == 0;
     }
 
     private static DurablePlanCommit SourceReceipt(DeploymentGenerationRow source) => new(DeploymentPlanId.Parse(source.PlanId.ToString()),

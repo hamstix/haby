@@ -63,7 +63,7 @@ internal static class UnusedWorkloadReplacement
         return source;
     }
 
-    private static RolloutOrigin[] DecodeSubmitted(GenerationStageCheckpointRow row, Guid deployment, long generation,
+    internal static RolloutOrigin[] DecodeSubmitted(GenerationStageCheckpointRow row, Guid deployment, long generation,
         string fingerprint, Guid submitted, string submittedHash, DateTimeOffset? releasedAt)
     {
         if (System.Text.Encoding.UTF8.GetByteCount(row.EvidenceJson) > 2097152 || row.ConfirmedAt > releasedAt)
@@ -71,7 +71,7 @@ internal static class UnusedWorkloadReplacement
         var value = System.Text.Json.JsonSerializer.Deserialize(row.EvidenceJson, RolloutMetadata.Default.SubmittedProof);
         if (row.Id != submitted || row.DeploymentId != deployment || row.Generation != generation || row.Stage != "WorkloadsSubmitted" || row.FormatVersion != 1 ||
             row.InputFingerprint != fingerprint || row.EvidenceFingerprint != submittedHash || ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson) != submittedHash ||
-            value is not { Format: 1, Stage: "WorkloadsSubmitted" } || value.Deployment != deployment || value.Generation != generation || value.InputFingerprint != fingerprint ||
+            value is not { Format: 1, Stage: "WorkloadsSubmitted", Deletions: null } || value.Deployment != deployment || value.Generation != generation || value.InputFingerprint != fingerprint ||
             value.Members is not { Length: > 0 and <= 512 } || value.Members.Select(member => member.Subject).Distinct(StringComparer.Ordinal).Count() != value.Members.Length ||
             value.Members.Select(member => member.Managed).Distinct().Count() != value.Members.Length || RolloutJson.Encode(value) != row.EvidenceJson)
             throw new InvalidDataException("Exact submitted Workload supersession evidence differs.");

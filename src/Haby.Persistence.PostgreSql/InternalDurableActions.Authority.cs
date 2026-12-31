@@ -31,14 +31,29 @@ internal sealed partial class InternalDurableActions
         context = await AdoptionContextAsync(db, source, stageGraph, context, handler, token, historical: completedRead, predecessors: predecessors, adoptionCheckpoint: adoptionCheckpoint, refreshedConfirmationReceipts: refreshedConfirmationReceipts,
             submission: submission, verifiedDependencies: verifiedDependencies, dependencySource: dependencySource);
         if (completedRead && handler.UpdatesObject && stageGraph.WorkloadUpdate is not null &&
-            PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(await db.ManagedWorkloads.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token)) is null &&
+            (stageGraph.WorkloadUpdate.Document.Release is not null ||
+                PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(await db.ManagedWorkloads.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId).Take(513).ToArrayAsync(token)) is null) &&
             await db.ApplicationDeployments.AsNoTracking().AnyAsync(row => row.Id == source.DeploymentId && row.AppliedGeneration == source.Generation, token))
         {
-            var fact = (await AppliedMemberFacts.ReadAsync(db, source, token)).Single(row => row.ManagedWorkloadId == managed && row.Role == AppliedMemberFacts.PrimaryRole);
+            var roster = await AppliedMemberFacts.ReadRosterAsync(db, source, token);
+            var fact = roster.Facts.Single(row => row.ManagedWorkloadId == managed && row.Role == AppliedMemberFacts.PrimaryRole);
             var verified = await AppliedMemberFacts.ReadActionAsync(db, fact, token);
             if (fact.FactGeneration != key.Generation.Value || fact.OperationId != key.OperationId.Value || verified.Intent.Marker != marker || verified.Intent.ActionContract != action)
                 throw new InvalidDataException("Current confirmed Workload fact differs.");
-            context = context with { ConfirmedFact = await AppliedMemberFacts.PrimaryFactAsync(db, source, key, verified, stageGraph.WorkloadUpdate.Document, token) };
+            var primary = await AppliedMemberFacts.PrimaryFactAsync(db, source, key, verified, stageGraph.WorkloadUpdate.Document, token);
+            context = context with { ConfirmedFact = primary };
+            // Once Applied, the previous release roster no longer describes the installed dependencies.
+            if (stageGraph.WorkloadUpdate.Document.Release is not null &&
+                PostgreSqlDurableDeploymentPlanner.FrozenWorkloadDependencies(roster.Managed)?.MemberFor(subject) is { } dependency)
+            {
+                context = context with { RetainedAdoption = dependency };
+                if (handler is IInternalWorkloadUpdatePlanner planner && planner.UsesCompanionTransitions(context))
+                {
+                    var current = await PostgreSqlDurableDeploymentPlanner.ReadAppliedNamedCompanionsAsync(db, source, roster, context, null, token);
+                    context = context with { ConfirmedFact = primary with { CurrentCompanions = current } };
+                }
+                else context = context with { AdoptionReceipts = await ReadLegacyDependencyReceiptsAsync(db, context, roster.Facts, token) };
+            }
         }
         else
         {
@@ -52,7 +67,15 @@ internal sealed partial class InternalDurableActions
 
     // These are current catalog rows, even when the generation and typed predecessor
     // proofs are already known. Confirmation reads them without rebuilding the action graph.
-    private async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ReadActionContextPinsAsync(
+    internal Task<(InternalActionContext Context, IInternalActionHandler Handler)> ReadActionContextPinsAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action,
+        Guid marker, Guid managed, DurablePlanningInputs inputs, DurableOperationGraph stageGraph, CancellationToken token, bool joinFrozen,
+        bool requireInstallation = false, string actionMember = "", ConfirmedWorkloadFact? confirmedIdentity = null, ConfirmedWorkloadFact? retainedPrimary = null) =>
+        ReadActionContextPinsCoreAsync(handlers, typedCodecs, db, source, key, subject, action, marker, managed,
+            inputs, stageGraph, token, joinFrozen, requireInstallation, actionMember, confirmedIdentity, retainedPrimary);
+
+    private static async Task<(InternalActionContext Context, IInternalActionHandler Handler)> ReadActionContextPinsCoreAsync(
+        IReadOnlyList<IInternalActionHandler> handlers, IReadOnlyList<IProviderConfigurationCodec> typedCodecs,
         ManifestCatalogDbContext db, DeploymentGenerationRow source, DurableOperationKey key, ProviderInput subject, string action,
         Guid marker, Guid managed, DurablePlanningInputs inputs, DurableOperationGraph stageGraph, CancellationToken token, bool joinFrozen,
         bool requireInstallation = false, string actionMember = "", ConfirmedWorkloadFact? confirmedIdentity = null, ConfirmedWorkloadFact? retainedPrimary = null)
@@ -79,14 +102,26 @@ internal sealed partial class InternalDurableActions
         var matches = handlers.Where(x => x.Contract.Subject == contract && x.Contract.ProviderKind == instance.ProviderKindId &&
             x.Contract.Configuration == revision.ConfigurationShapeId && x.Contract.Implementation == revision.ImplementationId && x.Contract.Action == action).ToArray();
         if (matches is not [var handler]) throw new InvalidDataException("Exact action handler unavailable or ambiguous.");
-        var companion = actionMember.Length == 0 || subject is not ProviderInput.Workload companionSubject ? null : stageGraph.WorkloadUpdate?.Document.Members
+        WorkloadAddition? addition = null;
+        if (subject is ProviderInput.Workload added && stageGraph.WorkloadUpdate?.Document.Release?.Addition(added) is { } approved)
+        {
+            addition = approved;
+            if (key.DeploymentId.ToString() != source.DeploymentId.ToString() || key.Generation.Value != source.Generation ||
+                marker == Guid.Empty || managed == Guid.Empty || exact.Instance.ToString() != addition.Member.Provider.ToString() ||
+                exact.Configuration.Value != addition.Member.Configuration ||
+                addition.Member.Objects.Where(item => "effect-" + AdditionRequest(added, item.Role) == key.OperationId.Value)
+                    .ToArray() is not [var selected] || WorkloadAdoptionAction.Member(selected.Role) != actionMember)
+                throw new InvalidDataException("Action is outside the accepted addition.");
+            addition.RequireHandler(selected.Role, handler);
+        }
+        var companion = addition is not null || actionMember.Length == 0 || subject is not ProviderInput.Workload companionSubject ? null : stageGraph.WorkloadUpdate?.Document.Members
             .Single(item => item.Component == companionSubject.Component.Value && item.Workload == companionSubject.Id.Value).CompanionUpdates?
             .SingleOrDefault(item => item.Member == actionMember);
         if (companion is not null && (handler.AdoptionEffectRole != WorkloadAdoptionAction.Kind(actionMember) || handler.UpdatesObject || handler.EstablishesIdentity))
             throw new InvalidDataException("Exact companion action handler unavailable.");
         var updatesObject = stageGraph.IncompleteSupersession is not null && subject is ProviderInput.Workload pendingSubject
             ? !handler.EstablishesIdentity && stageGraph.WorkloadUpdate!.Document.Members.Any(member => member.Component == pendingSubject.Component.Value && member.Workload == pendingSubject.Id.Value)
-            : stageGraph.WorkloadUpdate is not null;
+            : stageGraph.WorkloadUpdate is not null && addition is null;
         var exactIdentityRead = confirmedIdentity is not null && handler.EstablishesIdentity && confirmedIdentity.Operation == key &&
             confirmedIdentity.ManagedIdentity == managed && confirmedIdentity.Marker == marker;
         if (!handler.EstablishesIdentity && subject is ProviderInput.Workload initialSubject && stageGraph.IncompleteSupersession?.InitialMembers.SingleOrDefault(member =>
@@ -260,9 +295,15 @@ internal sealed partial class InternalDurableActions
 
     private static void RequireActionIntentShape(DurableActionIntentRow intent)
     {
+        if (intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576)
+            throw new InvalidDataException("Immutable action authority mismatch.");
+        RequireActionHeader(intent);
+    }
+
+    private static void RequireActionHeader(DurableActionIntentRow intent)
+    {
         if (intent.FormatVersion != 1 || intent.Marker == Guid.Empty || intent.ManagedIdentity == Guid.Empty ||
             intent.CheckpointId == Guid.Empty || string.IsNullOrEmpty(intent.InputFingerprint) ||
-            intent.Payload.Length is 0 or > 1_048_576 || System.Text.Encoding.UTF8.GetByteCount(intent.Payload) > 1_048_576 ||
             intent.OperationId != "effect-" + intent.RequestId ||
             intent.ActionMember.Length != 0 && (Subject(intent) is not ProviderInput.Workload memberSubject ||
                 !WorkloadAdoptionAction.ValidRole(intent.ActionMember) || WorkloadAdoptionAction.Member(intent.ActionMember) != intent.ActionMember ||

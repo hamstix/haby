@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -104,6 +105,101 @@ public sealed class RuntimeIdentityTests
         Assert.Throws<WorkloadContractException>(() => RuntimeIdentityCodec.Decode("{\"format\":1," + payload[1..]));
         Assert.Empty(api.Writes);
     }
+    [Fact]
+    public async Task Retirement_checks_the_current_account_and_recipient_vacancy_before_one_conditional_delete()
+    {
+        var context = Context();
+        var setup = new Api();
+        var handler = Handler(setup);
+        var created = await handler.ExecuteAsync(context, handler.Prepare(context), default);
+        var receipt = RuntimeIdentityCodec.Receipt(created.Receipt!);
+        var account = new WorkloadObjectTarget(receipt.Intent.Namespace, "ServiceAccount", receipt.Intent.Name, receipt.Uid);
+        var controller = new WorkloadObjectTarget(account.Scope, "Deployment", account.Name[..^"-runtime".Length], "controller-uid");
+        var labels = ImmutableSortedDictionary<string, string>.Empty.Add(DeploymentIntents.ManagedKey, context.ManagedIdentity.ToString("N"))
+            .Add(DeploymentIntents.OwnerKey, receipt.Intent.Owner.ToString("N"));
+        var proof = new RemovalSnapshot("scope-id", controller.Identity, context.ManagedIdentity, labels, labels);
+        foreach (var scenario in new[] { "current", "recipient", "namespace", "lost", "missing", "uid", "marker", "controller", "wrong",
+            "finalizer", "secret", "denied", "automount", "missing-rv" })
+        {
+            var sends = 0;
+            var vacant = false;
+            var api = new KernelTests.FakeApi((request, _) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/selfsubjectreviews", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, JsonNode.Parse("""{"status":{"userInfo":{"username":"operator"}}}"""u8)!.AsObject());
+                if (path.EndsWith("/selfsubjectaccessreviews", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, new JsonObject { ["status"] = new JsonObject { ["allowed"] = scenario != "denied" } });
+                if (path.EndsWith("/horizontalpodautoscalers", StringComparison.Ordinal))
+                    return KernelTests.Reply(200, JsonNode.Parse("""{"metadata":{"resourceVersion":"11"},"items":[]}"""u8)!.AsObject());
+                if (path == "/api/v1/namespaces/" + account.Scope)
+                    return KernelTests.Reply(200, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["name"] = account.Scope, ["uid"] = scenario == "namespace" ? "other" : "scope-id" },
+                        ["status"] = new JsonObject { ["phase"] = "Active" }
+                    });
+                if (path == $"/apis/apps/v1/namespaces/{controller.Scope}/deployments/{controller.Name}")
+                {
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    vacant = true;
+                    return scenario == "controller" ? KernelTests.Reply(200, new JsonObject()) : KernelTests.Reply(404, new JsonObject
+                    {
+                        ["apiVersion"] = "v1",
+                        ["kind"] = "Status",
+                        ["status"] = "Failure",
+                        ["reason"] = "NotFound",
+                        ["code"] = 404,
+                        ["details"] = new JsonObject { ["group"] = "apps", ["kind"] = "deployments", ["name"] = controller.Name }
+                    });
+                }
+                if (scenario == "recipient" && path.EndsWith("/pods", StringComparison.Ordinal))
+                {
+                    var pod = JsonNode.Parse("""
+                        {"metadata":{"name":"peer","namespace":"test","uid":"peer","labels":{"app":"peer"}},
+                         "spec":{"containers":[{"name":"main","image":"peer"}]}}
+                        """u8)!;
+                    pod["spec"]!["serviceAccountName"] = account.Name;
+                    return KernelTests.Reply(200, new JsonObject { ["metadata"] = new JsonObject { ["resourceVersion"] = "11" }, ["items"] = new JsonArray(pod) });
+                }
+                if (AdoptionPlanningTests.Inventory(request) is { } inventory) return inventory;
+                Assert.Equal($"/api/v1/namespaces/{account.Scope}/serviceaccounts/{account.Name}", path);
+                var actual = setup.Account!.DeepClone().AsObject();
+                actual["metadata"]!["resourceVersion"] = "93";
+                if (request.Method == HttpMethod.Delete)
+                {
+                    Assert.True(vacant);
+                    if (scenario == "lost") throw new HttpRequestException("Response lost.");
+                    return KernelTests.Reply(200, actual);
+                }
+                Assert.Equal(HttpMethod.Get, request.Method);
+                switch (scenario)
+                {
+                    case "missing": return KernelTests.Reply(404, new JsonObject());
+                    case "uid": actual["metadata"]!["uid"] = "other"; break;
+                    case "marker": actual["metadata"]!["annotations"]![DeploymentIntents.OperationKey] = "other"; break;
+                    case "finalizer": actual["metadata"]!["finalizers"] = new JsonArray("other/guard"); break;
+                    case "secret": actual["secrets"] = new JsonArray(new JsonObject { ["name"] = "foreign" }); break;
+                    case "automount": actual["automountServiceAccountToken"] = true; break;
+                    case "missing-rv": actual["metadata"]!["resourceVersion"] = null; break;
+                }
+                return KernelTests.Reply(200, actual);
+            });
+            using var client = new k8s.Kubernetes(new KubernetesClientConfiguration { Host = "https://fixture.invalid" }, api);
+            Task Delete() => RemovalPreflight.DeleteAccountAsync(client, account, receipt, controller,
+                scenario == "wrong" ? proof with { DeploymentUid = "wrong" } : proof, () => sends++, default);
+            if (scenario == "lost") await Assert.ThrowsAsync<HttpRequestException>(Delete);
+            else if (scenario == "missing") await Assert.ThrowsAsync<k8s.Autorest.HttpOperationException>(Delete);
+            else if (scenario == "current") await Delete();
+            else await Assert.ThrowsAsync<InvalidDataException>(Delete);
+            Assert.Equal(scenario is "current" or "lost" ? 1 : 0, sends);
+            Assert.Equal(sends, api.Methods.Count(item => item == "DELETE"));
+            if (sends == 0) continue;
+            var body = JsonNode.Parse(api.Bodies.Last())!["preconditions"]!;
+            Assert.Equal(account.Identity, body["uid"]!.GetValue<string>());
+            Assert.Equal("93", body["resourceVersion"]!.GetValue<string>());
+        }
+    }
+
     private sealed class Api : DelegatingHandler
     {
         internal string Fault = ""; internal JsonObject? Account; internal List<string> Writes = []; internal List<string> Reviews = [];

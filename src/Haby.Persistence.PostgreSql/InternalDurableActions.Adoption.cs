@@ -44,14 +44,28 @@ internal sealed partial class InternalDurableActions
         IReadOnlyDictionary<string, string>? refreshedConfirmationReceipts = null, WorkloadSubmitInvocation? submission = null,
         IReadOnlyDictionary<string, string>? verifiedDependencies = null, SubmitDependencySource? dependencySource = null)
     {
-        if (graph.Acquisitions.WorkloadDependencies is not { } adoption)
+        var addition = context.Subject is ProviderInput.Workload added
+            ? ReleaseDependencies.For(graph.WorkloadUpdate?.Document.Release, added) : null;
+        if (addition is not null)
+        {
+            if (graph.Acquisitions.WorkloadAdoption is not null || graph.AdoptionProof.Count != 0)
+                throw new InvalidDataException("Release acquisition cannot share an initial roster.");
+            context = context with
+            {
+                Inputs = context.Inputs with
+                {
+                    Acquisitions = new ResourceAcquisitionIntent(context.Inputs.Acquisitions.Resources, addition.Local)
+                }
+            };
+        }
+        if ((addition?.Local ?? graph.Acquisitions.WorkloadDependencies) is not { } adoption)
         {
             if (context.CompanionUpdate is not null) return await CompanionDependencyContextAsync(db, source, context, token, submission);
             if (handler.AdoptionEffectRole is not null || context.ActionMember.Length != 0) throw new InvalidDataException("Adoption action outside adoption generation.");
             return context;
         }
         var (member, index) = adoption.RequireMember(context.Subject);
-        if (graph.AdoptionProof.Count != adoption.Members.Length)
+        if (addition is null && graph.AdoptionProof.Count != adoption.Members.Length)
             throw new InvalidDataException("Exact adoption proof unavailable.");
         var role = context.ActionMember.Length != 0 ? context.ActionMember : handler.AdoptionEffectRole ??
             (handler.EstablishesIdentity ? handler.AdoptionIdentityRole : null);
@@ -60,7 +74,7 @@ internal sealed partial class InternalDurableActions
             role == WorkloadAdoptionAction.Delete && !WorkloadAdoptionAction.Replaces(member) ||
             role is not ("target" or WorkloadAdoptionAction.Delete) && (!WorkloadAdoptionAction.IsDependency(role) || !member.Objects.Any(x => x.Role == role)))
             throw new InvalidDataException("Action is outside the frozen adoption inventory.");
-        context = context with { Adoption = graph.AdoptionProof[index] };
+        context = context with { Adoption = addition?.Proof ?? graph.AdoptionProof[index] };
         if (member.Objects.Any(x => x.Role == role && x.Action == AdoptionObjectAction.Adopt))
             return context;
 
@@ -97,7 +111,7 @@ internal sealed partial class InternalDurableActions
         // Every selected existing object across the generation is confirmed by its own
         // immutable journal receipt before any dependency or Pod-template effect.
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var target in adoption.Members)
+        foreach (var target in addition?.Cohort ?? adoption.Members)
         {
             var subject = new ProviderInput.Workload(ManifestLocalId.Create(target.Component), ManifestLocalId.Create(target.Workload));
             foreach (var item in target.Objects.Where(x => x.Action == AdoptionObjectAction.Adopt && WorkloadAdoptionAction.IsDependency(x.Role)))

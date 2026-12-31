@@ -91,7 +91,7 @@ public sealed partial class ManifestOperatorService
             Status = CommitStatus.Found,
             WorkloadSubmission = submission is null ? null : SubmissionSummary(submission),
             DesiredGeneration = await GenerationSummaryAsync(saved, context.CancellationToken),
-            WorkloadStage = submission is not null && saved.Inputs.Providers.Entries.Keys.Any(x => x is ProviderInput.Workload)
+            WorkloadStage = submission is not null && HasWorkloadStage(saved)
                 ? StageSummary(submission.Submission, submission.AppliedGeneration) : null,
             Progress = await OperationCall(async () =>
             {
@@ -112,9 +112,14 @@ public sealed partial class ManifestOperatorService
         TechnicalActorId = value.ActorId
     };
 
+    internal static bool HasWorkloadStage(DurableDesiredGeneration value) =>
+        value.Inputs.Providers.Entries.Keys.Any(x => x is ProviderInput.Workload) ||
+        value.Graph?.WorkloadUpdate?.Document is { } update && update.Deployment.ToString() == value.DeploymentId.ToString() &&
+        update.TargetGeneration == value.Generation.Value && WorkloadUpdateDocument.EmptyAfterWithdrawal(update);
+
     private async Task<WorkloadAcceptanceStage?> StageSummaryAsync(DurableDesiredGeneration value, CancellationToken token)
     {
-        var stage = value.Inputs.Providers.Entries.Keys.Any(x => x is ProviderInput.Workload)
+        var stage = HasWorkloadStage(value)
             ? await deploymentAdmission.ReadStageAsync(value.DeploymentId, value.Generation, token) : null;
         if (stage is null) return null;
         var submission = await workloadSubmission.ReadAsync(value.DeploymentId, value.Generation, token);

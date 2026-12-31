@@ -24,6 +24,484 @@ namespace Haby.PostgreSql.IntegrationTests;
 public sealed partial class PostgreSqlPairImportTests
 {
     [Fact]
+    public async Task Public_release_retires_an_adopted_pair_recipient_only_with_current_pair_evidence()
+    {
+        var pair = await ExistingPair();
+        await ArrangeManagedPairParity(pair);
+        await using var password = await PasswordGuard(pair);
+        var original = await Snapshot(pair);
+        await using var backend = new WorkloadPlanAbsenceFixture();
+        await backend.StartAsync();
+        var prepared = await PreparePublicFirstWorkload(pair, acquisitionMode: ResourceAcquisitionMode.Adopt,
+            releaseBackend: backend);
+        var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: true, distinctAccounts: true,
+            retainedPrimary: true);
+        var prior = Generation(prepared.Accepted);
+        var manifest = prepared.Target["manifest"]!;
+        var application = manifest["metadata"]!["id"]!.GetValue<string>();
+        var deploymentPath = $"/apis/apps/v1/namespaces/test/deployments/{application}-worker-main";
+        var accountPath = $"/api/v1/namespaces/test/serviceaccounts/{application}-worker-main-runtime";
+        var deniedAtClosure = false;
+        backend.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{application}-consumer-main");
+        backend.ExpectMissing($"/api/v1/namespaces/test/serviceaccounts/{application}-consumer-main-runtime");
+        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+        {
+            await RequireWorkloadResources(client, prior);
+            await SubmitWorkload(client, prior);
+            Assert.True((await WaitWorkload(client, prior, "initial-adopted-pair")).CurrentApplied);
+            var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var before = await factory.CreateDbContextAsync();
+            var initial = await before.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+            Assert.Equal(new[] { "app-login", "db" }, initial.Select(item => item.Resource));
+            Assert.All(initial, item =>
+            {
+                Assert.Equal(ResourceOrigin.Adopted, item.Origin);
+                Assert.Equal(ResourceLifecycleAuthority.Provisioned, item.Authority);
+            });
+            var grant = await before.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            var receipt = await before.ResourceObservationReceipts.AsNoTracking().SingleAsync();
+            var account = RuntimeIdentityCodec.Receipt((await before.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.Role == RuntimeIdentityCodec.Role)).Payload);
+            await DurableDeploymentPlanningTests.StageRemovalAsync(before, backend, account);
+            backend.AcceptWithdrawal = true;
+            var resources = manifest["spec"]!["resources"]!.AsObject();
+            var components = manifest["spec"]!["components"]!.AsObject();
+            resources["db-b"] = resources["db"]!.DeepClone();
+            resources["db-b"]!["properties"]!["name"] = "haby424_" + Guid.NewGuid().ToString("N");
+            resources["login-b"] = resources["app-login"]!.DeepClone();
+            resources["login-b"]!["properties"]!["databaseRef"] = "db-b";
+            components["consumer"] = components["worker"]!.DeepClone();
+            components["consumer"]!["bindings"]!["use"]!["target"]!["resourceRef"] = "login-b";
+            var worker = components["worker"]!;
+            var originalDatabase = resources["db"]!;
+            var originalLogin = resources["app-login"]!;
+            Assert.True(components.Remove("worker"));
+            Assert.True(resources.Remove("app-login"));
+            Assert.True(resources.Remove("db"));
+            prepared.Target["applicationVersion"] = "retain-adopted-pair";
+            var imported = await client.ImportAsync(new() { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(prepared.Target.ToJsonString()) });
+            Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+            var accepted = await CheckAndCommitWorkload(client, new()
+            {
+                EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference,
+                Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = prior.Generation
+            }, planned: plan =>
+            {
+                Assert.Empty(plan.Plan.ReusedResources);
+                Assert.Equal(new[] { "app-login", "db" }, plan.Plan.RetainedResources.Select(item => item.ResourceId).Order());
+                Assert.Equal(5, plan.Plan.Operations.Count);
+                TrackProvisionedPair(plan.Plan.Operations.Single(item => item.OperationId == "db-b-create").TargetName,
+                    plan.Plan.Operations.Single(item => item.OperationId == "login-b-create").TargetName);
+            });
+            var target = Generation(accepted);
+            await RequireWorkloadResources(client, target);
+            await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
+            try
+            {
+                var blocked = await client.SubmitGenerationAsync(target);
+                Assert.Equal("stopped", blocked.Outcome);
+                Assert.Equal("resource-reuse-conflict", blocked.Reason);
+                Assert.Equal(1, fixture.CreateWrites());
+                backend.AssertWithdrawal();
+                await using var stopped = await factory.CreateDbContextAsync();
+                Assert.False(await stopped.ActionIntents.AnyAsync(row => row.Generation == target.Generation && row.Component != null));
+            }
+            finally { await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN"); }
+            await SubmitWorkload(client, target);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, grant.BindingId, grant.RevisionId, default));
+            try
+            {
+                var refused = await WaitWorkload(client, target, "adopted-closure-drift");
+                Assert.True(deniedAtClosure);
+                Assert.False(refused.CurrentApplied);
+                await using var stopped = await factory.CreateDbContextAsync();
+                Assert.Equal(prior.Generation, (await stopped.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                Assert.True(await stopped.RuntimeConfigurationPermissions.AnyAsync(row => row.Id == grant.Id &&
+                    row.BindingId == grant.BindingId && row.ConcurrencyToken == grant.ConcurrencyToken));
+                Assert.False(await stopped.GenerationStageCheckpoints.AnyAsync(row => row.Generation == target.Generation &&
+                    row.Stage == InitialRetirementCompletion.Stage));
+            }
+            finally
+            {
+                if (deniedAtClosure) await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN");
+            }
+            Assert.True((await WaitWorkload(client, target, "retained-adopted")).CurrentApplied);
+            backend.AssertWithdrawal(deploymentPath, accountPath);
+            Assert.Equal(2, fixture.CreateWrites());
+            Assert.Equal(0, fixture.UpdateWrites());
+            await using var after = await factory.CreateDbContextAsync();
+            var current = await after.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+            Assert.Equal(new[] { "app-login", "db", "db-b", "login-b" }, current.Select(item => item.Resource));
+            Assert.Equal(initial.Select(item => item.Id), current.Take(2).Select(item => item.Id));
+            Assert.Equal(receipt.Id, (await after.ResourceObservationReceipts.AsNoTracking().SingleAsync()).Id);
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, grant.BindingId, grant.RevisionId, default));
+
+            backend.NextWithdrawal(deploymentPath, accountPath);
+            resources.Add("db", originalDatabase);
+            resources.Add("app-login", originalLogin);
+            components.Add("worker", worker);
+            var returning = await Propose("return-adopted-pair", target, plan =>
+            {
+                Assert.Empty(plan.Operations);
+                Assert.Empty(plan.RetainedResources);
+                Assert.Equal(new[] { "app-login", "db" },
+                    plan.ReusedResources.Where(item => item.Reintroduced).Select(item => item.ResourceId).Order());
+            });
+            var execution = await RequireWorkloadResources(client, returning);
+            await using (var read = await factory.CreateDbContextAsync())
+            {
+                var desired = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == returning.Generation);
+                var inputs = desired.Inputs();
+                var pin = inputs.Configuration!.RenderPins.Single(item => item.Component.Value == "worker");
+                var evidence = services.GetRequiredService<IConfigurationOutputEvidence>();
+                var request = new DurableOperationKey(ApplicationDeploymentId.Parse(returning.DeploymentId),
+                    DeploymentGeneration.Create(returning.Generation), pin.Producer);
+                ValueTask<ExternalOperationOutput?> ReadOutput(DurableOperationKey key) => evidence.ReadAsync(key,
+                    new(inputs.Environment, inputs.Revision.ApplicationRecordId, pin.ResourceLocalId),
+                    pin.ProducerAction, pin.OutputContract, pin.OutputKey, default);
+                Assert.Null(await ReadOutput(request));
+                using (new DeploymentExecutionScope(request.DeploymentId, request.Generation, Guid.CreateVersion7()))
+                    Assert.Null(await ReadOutput(request));
+                using (new DeploymentExecutionScope(request.DeploymentId, request.Generation, Guid.Parse(execution.ExecutionId)))
+                {
+                    Assert.Null(await ReadOutput(request with { Generation = DeploymentGeneration.Create(prior.Generation - 1) }));
+                    Assert.NotNull(await ReadOutput(request));
+                }
+            }
+            await SubmitWorkload(client, returning);
+            Assert.True((await WaitWorkload(client, returning, "returned-adopted")).CurrentApplied);
+            await using var reinstalled = await factory.CreateDbContextAsync();
+            var restored = await reinstalled.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "worker");
+            Assert.NotEqual(account.Intent.ManagedWorkload, restored.Id);
+            var restoredBinding = await reinstalled.RuntimeIdentityBindings.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == restored.Id);
+            var restoredGrant = await reinstalled.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.BindingId == restoredBinding.Id);
+            Assert.NotEqual(grant.BindingId, restoredGrant.BindingId);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, restoredGrant.BindingId, restoredGrant.RevisionId, default));
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, grant.BindingId, grant.RevisionId, default));
+            Assert.Equal(receipt.Id, (await reinstalled.ResourceObservationReceipts.AsNoTracking().SingleAsync()).Id);
+            Assert.Equal(current.Select(row => row.Id), await reinstalled.CurrentResourceManagement.AsNoTracking()
+                .OrderBy(row => row.Resource).Select(row => row.Id).ToArrayAsync());
+            var consumer = await reinstalled.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "consumer");
+            var leaving = RuntimeIdentityCodec.Receipt((await reinstalled.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.ManagedWorkloadId == consumer.Id && row.Role == RuntimeIdentityCodec.Role)).Payload);
+            await DurableDeploymentPlanningTests.StageRemovalAsync(reinstalled, backend, leaving);
+            backend.AcceptWithdrawal = true;
+            Assert.True(resources.Remove("login-b"));
+            Assert.True(resources.Remove("db-b"));
+            Assert.True(components.Remove("consumer"));
+            var final = await Propose("keep-active-adopted-pair", returning, plan =>
+            {
+                Assert.Empty(plan.Operations);
+                Assert.Equal(new[] { "db-b", "login-b" }, plan.RetainedResources.Select(item => item.ResourceId).Order());
+                Assert.Equal(new[] { "app-login", "db" }, plan.ReusedResources.Select(item => item.ResourceId).Order());
+                Assert.All(plan.ReusedResources, item => Assert.False(item.Reintroduced));
+            });
+            var resumed = await RequireWorkloadResources(client, final);
+            await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
+            try
+            {
+                var refused = await client.SubmitGenerationAsync(final);
+                Assert.Equal("stopped", refused.Outcome);
+                Assert.Equal("resource-reuse-conflict", refused.Reason);
+                backend.AssertWithdrawal();
+            }
+            finally { await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN"); }
+            using (new DeploymentExecutionScope(ApplicationDeploymentId.Parse(final.DeploymentId),
+                DeploymentGeneration.Create(final.Generation), Guid.Parse(resumed.ExecutionId)))
+            await using (var read = await factory.CreateDbContextAsync())
+            await using (var snapshot = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+            {
+                var desired = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == final.Generation);
+                var actions = services.GetRequiredService<InternalDurableActions>();
+                Assert.NotNull(await actions.ReadPendingDeletionAsync(read, desired, default));
+            }
+            await SubmitWorkload(client, final);
+            Assert.True((await WaitWorkload(client, final, "active-adopted")).CurrentApplied);
+            backend.AssertWithdrawal($"/apis/apps/v1/namespaces/test/deployments/{application}-consumer-main",
+                $"/api/v1/namespaces/test/serviceaccounts/{application}-consumer-main-runtime");
+            Assert.Equal(3, fixture.CreateWrites());
+            Assert.Equal(0, fixture.UpdateWrites());
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, restoredGrant.BindingId, restoredGrant.RevisionId, default));
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, grant.BindingId, grant.RevisionId, default));
+
+            async Task<GenerationRequest> Propose(string version, GenerationRequest source, Action<DurablePlanSummary> verify)
+            {
+                prepared.Target["applicationVersion"] = version;
+                var revision = await client.ImportAsync(new() { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(prepared.Target.ToJsonString()) });
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, revision.OutcomeCase);
+                return Generation(await CheckAndCommitWorkload(client, new()
+                {
+                    EnvironmentId = "pilot", Reference = revision.Created.Revision.Reference,
+                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = source.Generation
+                }, planned: value => verify(value.Plan)));
+            }
+        }, fault: point =>
+        {
+            if (point != InternalActionFault.BeforeUpdateApplied || deniedAtClosure) return;
+            Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN").GetAwaiter().GetResult();
+            deniedAtClosure = true;
+        }, withdrawal: true);
+        Assert.True(original == await Snapshot(pair), "Retirement changed the adopted pair.");
+        Assert.True(await PasswordUnchanged(password, pair));
+    }
+
+    [Fact]
+    public Task Public_release_provisions_a_complete_login_pair_for_its_new_member() =>
+        CheckSecondProvisionedPairAsync(null);
+
+    [Fact]
+    public async Task Public_release_provisions_a_new_pair_while_preserving_the_active_adopted_group()
+    {
+        var pair = await ExistingPair();
+        await ArrangeManagedPairParity(pair);
+        await using var password = await PasswordGuard(pair);
+        var original = await Snapshot(pair);
+        await CheckSecondProvisionedPairAsync(pair);
+        Assert.True(original == await Snapshot(pair), "The existing adopted group changed.");
+        Assert.True(await PasswordUnchanged(password, pair));
+    }
+
+    private async Task CheckSecondProvisionedPairAsync(Pair? pair)
+    {
+        await using var backend = new WorkloadPlanAbsenceFixture();
+        await backend.StartAsync();
+        var prepared = await PreparePublicFirstWorkload(pair,
+            acquisitionMode: pair is null ? ResourceAcquisitionMode.Provision : ResourceAcquisitionMode.Adopt,
+            releaseBackend: backend);
+        var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: true, distinctAccounts: true);
+        var prior = Generation(prepared.Accepted);
+        var manifest = prepared.Target["manifest"]!;
+        var application = manifest["metadata"]!["id"]!.GetValue<string>();
+        var deploymentPath = $"/apis/apps/v1/namespaces/test/deployments/{application}-consumer-main";
+        var accountPath = $"/api/v1/namespaces/test/serviceaccounts/{application}-consumer-main-runtime";
+        backend.ExpectMissing(deploymentPath);
+        backend.ExpectMissing(accountPath);
+        ConfigurationDelivery.ConfigurationDeliveryClient delivery = null!;
+        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+        {
+            await RequireWorkloadResources(client, prior);
+            await SubmitWorkload(client, prior);
+            Assert.True((await WaitWorkload(client, prior, "initial-managed-pair")).CurrentApplied);
+            var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var before = await factory.CreateDbContextAsync();
+            var initial = await before.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+            Assert.Equal(new[] { "app-login", "db" }, initial.Select(item => item.Resource));
+            var original = await before.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            var resources = manifest["spec"]!["resources"]!.AsObject();
+            var components = manifest["spec"]!["components"]!.AsObject();
+            resources["db-b"] = resources["db"]!.DeepClone();
+            resources["db-b"]!["properties"]!["name"] = "haby424_" + Guid.NewGuid().ToString("N");
+            resources["login-b"] = resources["app-login"]!.DeepClone();
+            resources["login-b"]!["properties"]!["databaseRef"] = "db-b";
+            components["consumer"] = components["worker"]!.DeepClone();
+            components["consumer"]!["bindings"]!["use"]!["target"]!["resourceRef"] = "login-b";
+            string database = "", login = "";
+            var accepted = await CheckAndCommitWorkload(client, await Request("add-bound-pair", prior), planned: plan =>
+            {
+                Assert.Equal(2, plan.Plan.ReusedResources.Count);
+                Assert.Equal(new[] { "db-b-create", "db-b-restrict", "login-b-access", "login-b-create", "login-b-material" },
+                    plan.Plan.Operations.Select(item => item.OperationId).Order());
+                database = plan.Plan.Operations.Single(item => item.OperationId == "db-b-create").TargetName;
+                login = plan.Plan.Operations.Single(item => item.OperationId == "login-b-create").TargetName;
+                TrackProvisionedPair(database, login);
+            });
+            var added = Generation(accepted);
+            if (pair is not null)
+            {
+                Assert.All(initial, item => Assert.Equal(ResourceOrigin.Adopted, item.Origin));
+                string execution;
+                await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
+                try
+                {
+                    var denied = await client.ExecuteGenerationAsync(added);
+                    Assert.NotEqual(GenerationExecutionStatus.ResourcesReady, denied.Status);
+                    Assert.True(denied.HasExecutionId);
+                    execution = denied.ExecutionId;
+                    await using var control = new Npgsql.NpgsqlConnection(Control());
+                    await control.OpenAsync();
+                    await using var query = new Npgsql.NpgsqlCommand("""
+                        SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1)
+                            OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = $2)
+                        """, control);
+                    query.Parameters.AddWithValue(database);
+                    query.Parameters.AddWithValue(login);
+                    Assert.False(Assert.IsType<bool>(await query.ExecuteScalarAsync()));
+                    await using var stopped = await factory.CreateDbContextAsync();
+                    Assert.False(await stopped.DurableOperationAttempts.AnyAsync(row => row.Generation == added.Generation));
+                    Assert.False(await stopped.GenerationStageCheckpoints.AnyAsync(row => row.Generation == added.Generation));
+                    Assert.Equal(prior.Generation, (await stopped.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+                    Assert.Equal(1, fixture.CreateWrites());
+                    Assert.Equal(0, fixture.UpdateWrites());
+                }
+                finally { await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN"); }
+                var resumed = await client.ExecuteGenerationAsync(added);
+                Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, resumed.Status);
+                Assert.Equal(execution, resumed.ExecutionId);
+                Assert.Equal(added.Generation, resumed.Progress.Generation);
+                Assert.Equal(5, resumed.Progress.Completed);
+                Assert.Equal(resumed.Progress.Total, resumed.Progress.Completed);
+                Assert.NotNull(resumed.Progress.ResourcesReady);
+                Assert.NotEmpty(resumed.Progress.ResourcesReady.CheckpointId);
+            }
+            else await RequireWorkloadResources(client, added);
+            await SubmitWorkload(client, added);
+            Assert.True((await WaitWorkload(client, added, "bound-pair-ready")).CurrentApplied);
+            Assert.Equal(2, fixture.CreateWrites());
+            Assert.Equal(0, fixture.UpdateWrites());
+
+            await using var installed = await factory.CreateDbContextAsync();
+            var current = await installed.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+            Assert.Equal(new[] { "app-login", "db", "db-b", "login-b" }, current.Select(item => item.Resource));
+            Assert.Equal(initial.Select(item => item.Id), current.Take(2).Select(item => item.Id));
+            Assert.All(current, item => Assert.Equal(ResourceLifecycleAuthority.Provisioned, item.Authority));
+            var consumer = await installed.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "consumer");
+            var binding = await installed.RuntimeIdentityBindings.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == consumer.Id);
+            var grant = await installed.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.BindingId == binding.Id);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, original.BindingId, original.RevisionId, default));
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, original.BindingId, grant.RevisionId, default));
+            var account = RuntimeIdentityCodec.Receipt((await installed.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.ManagedWorkloadId == consumer.Id && row.Role == RuntimeIdentityCodec.Role)).Payload);
+            backend.ExpectTokenReview(binding.Audience, account.Intent.Namespace, account.Intent.Name, account.Uid);
+            var document = await delivery.DeliverRuntimeAsync(new()
+            {
+                BindingId = binding.Id.ToString("D"), RevisionId = grant.RevisionId.ToString("D")
+            }, new Metadata { { "authorization", "Bearer " + WorkloadPlanAbsenceFixture.ProjectedToken } });
+            backend.AssertTokenReviewed();
+            using var json = JsonDocument.Parse(document.Json.Memory);
+            var connection = new Npgsql.NpgsqlConnectionStringBuilder(json.RootElement.GetProperty("Connection"u8).GetString());
+            Assert.True(connection.Database == database && connection.Username == login && !string.IsNullOrEmpty(connection.Password));
+            connection.Pooling = false;
+            async Task<string> PairIdentity()
+            {
+                await using var probe = new Npgsql.NpgsqlConnection(connection.ConnectionString);
+                await probe.OpenAsync();
+                await using var check = new Npgsql.NpgsqlCommand("""
+                    SELECT d.oid::text || '/' || r.oid::text FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                    WHERE d.datname = $1 AND current_database() = d.datname AND r.rolname = $2 AND current_user = r.rolname
+                    """, probe);
+                check.Parameters.AddWithValue(database);
+                check.Parameters.AddWithValue(login);
+                return Assert.IsType<string>(await check.ExecuteScalarAsync());
+            }
+            var identity = await PairIdentity();
+
+            await DurableDeploymentPlanningTests.StageRemovalAsync(installed, backend, account);
+            backend.AcceptWithdrawal = true;
+            Assert.True(components.Remove("consumer"));
+            Assert.True(resources.Remove("login-b"));
+            var partial = await client.CreatePlanAsync(await Request("split-login-pair", added));
+            Assert.Equal(PlanningStatus.UnsupportedShape, partial.Status);
+            Assert.Null(partial.Plan);
+            Assert.True(resources.Remove("db-b"));
+            var retained = Generation(await CheckAndCommitWorkload(client, await Request("retain-bound-pair", added), planned: plan =>
+            {
+                Assert.Empty(plan.Plan.Operations);
+                Assert.Equal(new[] { "db-b", "login-b" }, plan.Plan.RetainedResources.Select(item => item.ResourceId).Order());
+            }));
+            await RequireWorkloadResources(client, retained);
+            await SubmitWorkload(client, retained);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            Assert.True((await WaitWorkload(client, retained, "bound-pair-retained")).CurrentApplied);
+            backend.AssertWithdrawal(deploymentPath, accountPath);
+            Assert.Equal(identity, await PairIdentity());
+            await using var after = await factory.CreateDbContextAsync();
+            Assert.Equal(current.Select(item => item.Id), await after.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource)
+                .Select(row => row.Id).ToArrayAsync());
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, original.BindingId, original.RevisionId, default));
+
+            async Task<CreatePlanRequest> Request(string version, GenerationRequest source)
+            {
+                prepared.Target["applicationVersion"] = version;
+                var imported = await client.ImportAsync(new() { OriginalEnvelope = Google.Protobuf.ByteString.CopyFromUtf8(prepared.Target.ToJsonString()) });
+                Assert.Equal(ImportReply.OutcomeOneofCase.Created, imported.OutcomeCase);
+                return new()
+                {
+                    EnvironmentId = "pilot", Reference = imported.Created.Revision.Reference,
+                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = source.Generation
+                };
+            }
+        }, withdrawal: true, releaseDelivery: value => delivery = value);
+    }
+
+    [Fact]
+    public async Task Public_release_preserves_the_protected_Reference_pair_and_rechecks_login_rights()
+    {
+        var pair = await ExistingPair();
+        await using var password = await PasswordGuard(pair);
+        var original = await Snapshot(pair);
+        await using var backend = new WorkloadPlanAbsenceFixture();
+        await backend.StartAsync();
+        var prepared = await PreparePublicFirstWorkload(pair, releaseBackend: backend);
+        var prior = Generation(prepared.Accepted);
+        var fixture = DurableDeploymentPlanningTests.ImportedWorkloadHandlers(distinctOwnedUids: true);
+        GenerationRequest target = null!;
+        Guid[] heads = [];
+        Guid[] attempts = [];
+        Guid receipt = default;
+        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+        {
+            await RequireWorkloadResources(client, prior);
+            await SubmitWorkload(client, prior);
+            Assert.True((await WaitWorkload(client, prior, "initial-pair-ready")).CurrentApplied);
+            var factory = services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using (var before = await factory.CreateDbContextAsync())
+            {
+                var current = await before.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+                Assert.Equal(new[] { "app-login", "db" }, current.Select(row => row.Resource));
+                Assert.All(current, row => Assert.Equal(ResourceLifecycleAuthority.ConsumptionOnly, row.Authority));
+                heads = current.Select(row => row.Id).ToArray();
+                var observation = await before.ResourceObservationReceipts.AsNoTracking().SingleAsync();
+                var group = ResourceObservationReceiptIntegrity.Decode(observation.Document);
+                receipt = observation.Id;
+                Assert.Equal(heads, group.Associations.OrderBy(item => item.Resource).Select(item => item.Management));
+                attempts = group.Operations.Select(item => item.Attempt).Order().ToArray();
+                Assert.Equal(2, attempts.Distinct().Count());
+                Assert.Equal(receipt, (await before.ProtectedApplicationCredentials.AsNoTracking().SingleAsync()).ConfirmedReceipt);
+            }
+            var manifest = prepared.Target["manifest"]!;
+            var application = manifest["metadata"]!["id"]!.GetValue<string>();
+            backend.ExpectMissing($"/apis/apps/v1/namespaces/test/deployments/{application}-consumer-main");
+            manifest["spec"]!["components"]!["consumer"] = JsonNode.Parse("""
+                {"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/peer:v1"}}}}}
+                """u8);
+            target = await PreparePublicImageUpdate(client, prepared.Target, prior);
+            await RequireWorkloadResources(client, target);
+            await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" NOLOGIN");
+            try
+            {
+                var blocked = await client.SubmitGenerationAsync(target);
+                Assert.Equal("stopped", blocked.Outcome);
+                Assert.Equal("resource-reuse-conflict", blocked.Reason);
+                Assert.Equal(1, fixture.CreateWrites());
+                Assert.Equal(0, fixture.UpdateWrites());
+                await using var check = await factory.CreateDbContextAsync();
+                Assert.False(await check.ActionIntents.AsNoTracking().AnyAsync(row => row.Generation == target.Generation));
+                Assert.Equal(prior.Generation, (await check.ApplicationDeployments.AsNoTracking().SingleAsync()).AppliedGeneration);
+            }
+            finally { await Sql(Control(), $"ALTER ROLE \"{pair.Login}\" LOGIN"); }
+        });
+        await ThroughPublicWorkloadHost(prepared.Connection, fixture, async (client, services) =>
+        {
+            await SubmitWorkload(client, target);
+            var applied = await WaitWorkload(client, target, "pair-release-ready");
+            Assert.True(applied.CurrentApplied);
+            Assert.True(applied.RetirementCompleted);
+            Assert.Equal(2, fixture.CreateWrites());
+            Assert.Equal(1, fixture.UpdateWrites());
+            await using var after = await services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>().CreateDbContextAsync();
+            Assert.Equal(heads, await after.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).Select(row => row.Id).ToArrayAsync());
+            Assert.Equal(receipt, (await after.ResourceObservationReceipts.AsNoTracking().SingleAsync()).Id);
+            Assert.Equal(receipt, (await after.ProtectedApplicationCredentials.AsNoTracking().SingleAsync()).ConfirmedReceipt);
+            var resourceAttempts = await after.DurableOperationAttempts.AsNoTracking()
+                .Where(row => row.Generation == prepared.Baseline.Generation).Select(row => row.AttemptId).ToArrayAsync();
+            Assert.Equal(attempts, resourceAttempts.Order());
+        });
+        Assert.True(original == await Snapshot(pair) && await PasswordUnchanged(password, pair),
+            "The protected Reference pair changed during the release.");
+    }
+
+    [Fact]
     public async Task Imported_pair_supports_standard_internal_workload_deployment_and_image_update_without_new_resource_effects()
     {
         var pair = await ExistingPair();
@@ -542,7 +1020,8 @@ public sealed partial class PostgreSqlPairImportTests
     private static async Task ThroughPublicWorkloadHost(string connection, DurableDeploymentPlanningTests.ImportedWorkloadFixture? fixture,
         Func<ManifestOperator.ManifestOperatorClient, IServiceProvider, Task> run,
         Action<IServiceCollection>? configure = null, Action<InternalActionFault>? fault = null,
-        Action<UpdateCompletionDiagnostic>? updateDiagnostic = null)
+        Action<UpdateCompletionDiagnostic>? updateDiagnostic = null,
+        bool withdrawal = false, Action<ConfigurationDelivery.ConfigurationDeliveryClient>? releaseDelivery = null)
     {
         await using var host = OperatorHostApplication.Build(["--Haby:PostgreSql:ConnectionString=" + connection,
             "--Haby:Tls:Enabled=false", "--Haby:Port=0"], registrations =>
@@ -552,11 +1031,13 @@ public sealed partial class PostgreSqlPairImportTests
                 p.GetServices<IProviderConfigurationCodec>(), p.GetServices<IExternalOperationOutputContract>(),
                 p.GetRequiredService<DurableActionAdmission>(), p.GetRequiredService<DurableOperationSerialization>(), p.GetRequiredService<TimeProvider>(),
                 fault: fault, configurationPreparation: p.GetRequiredService<InternalWorkloadConfiguration>(),
-                updateDiagnostic: updateDiagnostic, reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>()));
+                updateDiagnostic: updateDiagnostic, reuseVerifiers: p.GetServices<IDurableResourceReuseVerifier>(),
+                deletionRegistrations: withdrawal ? p.GetServices<IInternalDeletionHandler>() : []));
             configure?.Invoke(registrations);
         });
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single());
+        releaseDelivery?.Invoke(new(channel));
         await run(OperatorTestCredentials.Client(channel), host.Services);
         await host.StopAsync();
     }
@@ -619,11 +1100,13 @@ public sealed partial class PostgreSqlPairImportTests
         new() { DeploymentId = commit.DeploymentId, Generation = commit.Generation };
 
     private async Task<(string Connection, DurableCommitSummary Baseline, DurableCommitSummary Accepted, JsonObject Target)>
-        PreparePublicFirstWorkload(Pair? pair, bool checkInheritedGroup = false, ResourceAcquisitionMode acquisitionMode = ResourceAcquisitionMode.Reference)
+        PreparePublicFirstWorkload(Pair? pair, bool checkInheritedGroup = false, ResourceAcquisitionMode acquisitionMode = ResourceAcquisitionMode.Reference,
+            WorkloadPlanAbsenceFixture? releaseBackend = null)
     {
         var (catalog, environment, seedRevision) = await PrepareCatalog(PostgreSqlTransportMode.Disable, null, null);
-        await using var planning = new WorkloadPlanAbsenceFixture();
-        await planning.StartAsync();
+        await using var local = releaseBackend is null ? new WorkloadPlanAbsenceFixture() : null;
+        if (local is not null) await local.StartAsync();
+        var planning = releaseBackend ?? local!;
         await using var setup = WorkloadServices(catalog, kubernetesProbe: planning.CheckFixtureConfigurationAsync);
         await ArrangeWorkloadProvider(setup, environment, planning);
         var seed = await setup.GetRequiredService<IManifestRevisionQuery>().FindAsync(seedRevision, default);

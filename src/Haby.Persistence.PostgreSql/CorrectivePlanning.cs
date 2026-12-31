@@ -152,7 +152,7 @@ public sealed partial class PostgreSqlDurableDeploymentPlanner
             if (candidates is not [var handler]) throw new InvalidDataException("Exact corrective planning support unavailable.");
             if (handler is not IInternalReadinessHandler || handler is not IInternalRecipientObserver)
                 throw new InvalidDataException("Complete corrective CREATE continuation unavailable.");
-            var retainedAdoption = retainedAcquisition?.RequireMember(subject).Member;
+            var retainedAdoption = retainedAcquisition?.MemberFor(subject);
             var image = ((IInternalWorkloadCorrectionPlanner)handler).CaptureCorrection(previous, oldVersion, inputs, target.ApplicationVersion.Value, subject, retainedAdoption);
             significantInput |= image.PreviousImage != image.TargetImage || image.Replicas is not null || image.MinReadySeconds is not null || image.RolloutSeconds is not null || image.Document is not null || image.Selection is not null;
             var document = image.Document;

@@ -17,7 +17,7 @@ public sealed partial class ManifestCatalogDbContext
             e.ToTable("generation_stage_checkpoints", t =>
             {
                 t.HasCheckConstraint("CK_generation_stage_checkpoints_identity", "generation > 0 AND ((format_version = 2 AND stage = 'ResourcesReady') OR (format_version = 1 AND stage IN ('WorkloadsSubmitted', 'RolloutReady', 'ObjectTransitions', 'RetirementStarted')) OR (format_version = 2 AND stage = 'RetirementCompleted'))");
-                t.HasCheckConstraint("CK_generation_stage_applied_count", "(stage = 'RetirementCompleted' AND applied_member_count IS NOT NULL AND applied_member_count BETWEEN 1 AND 1536) OR (stage <> 'RetirementCompleted' AND applied_member_count IS NULL)");
+                t.HasCheckConstraint("CK_generation_stage_applied_count", "(stage = 'RetirementCompleted' AND applied_member_count IS NOT NULL AND applied_member_count BETWEEN 0 AND 1536) OR (stage <> 'RetirementCompleted' AND applied_member_count IS NULL)");
                 t.HasCheckConstraint("CK_generation_stage_checkpoints_bounds", "length(input_fingerprint) = 67 AND octet_length(evidence_json) <= 2097152");
             });
             e.HasKey(x => new { x.DeploymentId, x.Generation, x.Stage });

@@ -4,8 +4,44 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Haby.Persistence.PostgreSql;
 
+// Acquisition proofs belong to individual additions. Check earlier Adopt receipts
+// across the release without constructing one initial-acquisition roster for it.
+internal sealed record ReleaseDependencies(WorkloadAdoptionIntent Local, WorkloadAddition Addition, WorkloadRelease Release)
+{
+    internal DurableActionPayload Proof => Addition.Proof;
+    internal IEnumerable<WorkloadAdoptionMember> Cohort => Release.Added.Select(item => item.Member);
+
+    internal static ReleaseDependencies? For(WorkloadRelease? release, ProviderInput.Workload subject)
+    {
+        if (release?.Addition(subject) is not { } item) return null;
+        var local = new WorkloadAdoptionIntent([item.Member]);
+        return local.RequiresDependencies ? new(local, item, release) : null;
+    }
+}
+
 // Catalog-only inspection shared by submission and public observation. No effect preparation.
-internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null, ProviderInput.Workload[]? CompanionSubjects = null, bool CompanionHandoff = false, bool RetainedStop = false);
+internal sealed record WorkloadGenerationInspection(DurablePlanCommit? Accepted, ProviderInput.Workload[] Subjects, string? Reason = null, WorkloadAdoptionIntent? Adoption = null, ProviderInput.Workload[]? CompanionSubjects = null, bool CompanionHandoff = false, bool RetainedStop = false,
+    WorkloadRelease? Release = null)
+{
+    internal string? HandoffRefusal(bool requested)
+    {
+        if (Release is null) return WorkloadAdoptionIntent.HandoffRefusal(Adoption, CompanionHandoff, requested);
+        var selected = Subjects.Select(item => (item.Component.Value, item.Id.Value)).ToHashSet();
+        if (Adoption is not null || selected.Count != Subjects.Length ||
+            Release.Added.Any(item => !selected.Remove((item.Member.Component, item.Member.Workload)) ||
+                !item.Member.Objects.Any(action => action.Role == "deployment") ||
+                item.Member.Objects.Any(action => action.Action is not (AdoptionObjectAction.Adopt or AdoptionObjectAction.Create))))
+            return "unsupported-shape";
+        var transfer = Release.Added.Any(item => item.Member.Objects.Any(action => action.Action == AdoptionObjectAction.Adopt));
+        return WorkloadAdoptionIntent.HandoffRefusal(null, CompanionHandoff || transfer, requested);
+    }
+
+    internal WorkloadAdoptionMember? DependenciesFor(ProviderInput.Workload subject)
+    {
+        if (Adoption is not null) return Adoption.RequireMember(subject).Member;
+        return ReleaseDependencies.For(Release, subject)?.Addition.Member;
+    }
+}
 internal static class WorkloadGenerationAuthority
 {
     internal static async ValueTask<WorkloadGenerationInspection> InspectAsync(
@@ -21,11 +57,13 @@ internal static class WorkloadGenerationAuthority
         if (commit is null || !source.InternalEffects) return new(null, [], "unsupported-shape");
         var accepted = new DurablePlanCommit(DeploymentPlanId.Parse(commit.PlanId.ToString()), deployment, generation, commit.CommittedAt, commit.ActorId);
         if (source.SnapshotFormatVersion != DurableInputStorage.Version || source.GraphJson.Length > 2097152) return new(null, [], "unsupported-inventory");
-        var graph = DurableOperationGraphCodec.Decode(source.GraphJson);
+        var inspectedGraph = source.GraphJson;
+        var graph = DurableOperationGraphCodec.Decode(inspectedGraph);
         var transition = graph.WorkloadUpdate is not null;
         var retirement = graph.Retirement?.Document;
         if (!transition && (retirement is null || retirement.ObsoleteObjects.Length != 0 || retirement.ObsoletePublications.Length != 0)) return new(null, [], "unsupported-inventory");
         source = completedRead ? await InternalGenerationAuthority.RequireStageReadAsync(db, accepted, token) : await InternalGenerationAuthority.RequireStageAsync(db, accepted, token);
+        if (inspectedGraph != source.GraphJson) throw new InvalidDataException("Generation changed during inspection.");
         if (!completedRead && (DeploymentExecutionScope.Current is not null || InternalResourceStage.IsInitialObservedAcquisition(source.Inputs(), graph)) &&
             await DurableAggregateCompletion.ReadAsync(db, source, token, internalResourceStage: true) is null)
             return new(null, [], "resources-not-ready");
@@ -34,6 +72,8 @@ internal static class WorkloadGenerationAuthority
         var selection = await configuration.SelectAsync(db, source, token);
         await actions.RequireSubmissionSupportAsync(db, source, selection, deploymentAction, identityAction, token);
         var subjects = selection.Keys.OrderBy(x => x.Component.Value, StringComparer.Ordinal).ThenBy(x => x.Id.Value, StringComparer.Ordinal).ToArray();
+        if (graph.WorkloadUpdate?.Document.Release is not null && graph.Acquisitions.WorkloadAdoption is not null)
+            return new(null, [], "unsupported-shape");
         if (transition && graph.Acquisitions.WorkloadDependencies is not null) return new(null, [], "unsupported-shape");
         if (!transition && graph.Acquisitions.WorkloadAdoption is { } initial &&
             !initial.CoversInitialSubjects(subjects, graph.AdoptionProof.Count)) return new(null, [], "unsupported-shape");
@@ -56,6 +96,7 @@ internal static class WorkloadGenerationAuthority
             companionSubjects.Add(subject);
         }
         return new(accepted, subjects, Adoption: graph.Acquisitions.WorkloadDependencies, CompanionSubjects: companionSubjects.ToArray(),
+            Release: graph.WorkloadUpdate?.Document.Release,
             RetainedStop: graph.WorkloadUpdate?.Document.Members.Any(member => member.RetainsDeployment && member.Maintenance?.StopReference is not null) == true,
             CompanionHandoff: graph.WorkloadUpdate?.Document.Members.Any(member => member.CompanionUpdates?.Any(item => item.RequiresHandoff) == true) == true);
     }

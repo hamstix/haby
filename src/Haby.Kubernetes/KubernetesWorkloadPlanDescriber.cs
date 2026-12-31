@@ -7,9 +7,81 @@ using Haby.Kubernetes.Contracts;
 namespace Haby.Kubernetes;
 
 /// <summary>Pure projection from frozen inputs; never resolves current selectors or credentials.</summary>
-public sealed class KubernetesWorkloadPlanDescriber : IWorkloadPlanDescriber, IWorkloadUpdateDescriber
+public sealed class KubernetesWorkloadPlanDescriber : IWorkloadPlanDescriber, IWorkloadUpdateDescriber, IWorkloadReleaseDescriber
 {
     public string ImplementationId => KubernetesProviderConfigurationCodec.Implementation;
+    string IWorkloadReleaseDescriber.ManagedTargetContract => "haby.kubernetes.workload-target/v1";
+
+    internal static WorkloadObjectTarget RemovalDeployment(WorkloadRemoval removal)
+    {
+        if (removal.Facts.Where(x => x.Role == "deployment").ToArray() is not [var deployment])
+            throw new InvalidDataException("Expected one Deployment.");
+        var target = deployment.Target ?? throw new InvalidDataException("Missing Deployment review.");
+        if (deployment.Contract != "haby.kubernetes.deployment-receipt/v4" || deployment.Format != 4 ||
+            target.Identity != removal.Confirmation.Identity || target.Kind != "Deployment" ||
+            removal.Target.Contract != "haby.kubernetes.workload-target/v1" || removal.Target.Format != 1 ||
+            JsonSerializer.Deserialize(removal.Target.Payload, RuntimeIdentityJson.Default.WorkloadTarget) != new WorkloadTarget(target.Scope, target.Name))
+            throw new InvalidDataException("Deletion review differs from the original Deployment.");
+        return target;
+    }
+
+    internal static ReleaseTarget RemovalTarget(WorkloadObjectTarget target, WorkloadRemovalFact fact)
+    {
+        var value = fact.Target ?? throw new InvalidDataException("Missing deletion target.");
+        var known = fact.Role switch
+        {
+            "deployment" => value == target,
+            "runtime-identity" => fact.Format == 1 && fact.Contract == "haby.kubernetes.runtime-account-receipt/v1" &&
+                value.Kind == "ServiceAccount" && value.Name == target.Name + "-runtime",
+            _ when fact.Role.StartsWith("adopted-", StringComparison.Ordinal) =>
+                fact.Format == 1 && fact.Contract == "haby.kubernetes.adoption-takeover-receipt/v1" &&
+                WorkloadAdoptionAction.ValidRole(fact.Role[8..]) && WorkloadAdoptionAction.Kind(fact.Role[8..]) switch
+                {
+                    "service" => value.Kind == "Service",
+                    "headless" => fact.Role == "adopted-headless" && value.Kind == "Service",
+                    "ingress" => value.Kind == "Ingress",
+                    _ => false
+                },
+            _ => false
+        };
+        if (!known || value.Scope != target.Scope) throw new InvalidDataException("Deletion scope differs.");
+        return new ReleaseTarget(fact.Role, ReleaseChange.Delete, value.Scope, value.Kind, value.Name, value.Identity);
+    }
+
+    WorkloadPlanItem IWorkloadReleaseDescriber.DescribeRemoval(WorkloadRemoval removal)
+    {
+        var target = RemovalDeployment(removal);
+        _ = RemovalSnapshot.Read(removal.Observation, removal.ManagedIdentity, target.Identity);
+        var targets = removal.Facts.Where(fact => fact.Role != "primary-action" && !fact.Retired)
+            .Select(fact => RemovalTarget(target, fact)).ToArray();
+        return new(removal.Component, removal.Workload, "kubernetes.workload/v1alpha1", target.Name, removal.Confirmation.Image, [])
+        {
+            Release = new(ReleaseChange.Delete, removal.Provider, targets)
+        };
+    }
+
+    WorkloadReleaseView IWorkloadReleaseDescriber.DescribeAddition(ManifestRevision revision, DurablePlanningInputs inputs,
+        ProviderInput.Workload subject, WorkloadAddition addition)
+    {
+        var workload = InternalDeploymentAction.Resolve(inputs, revision.ApplicationVersion.Value, subject);
+        var proof = KubernetesAdoptionObjects.Decode(addition.Proof);
+        if (addition.Target != RuntimeIdentityCodec.Target(workload) ||
+            proof is not { Objects: not null, Target: not null, Routes: not null, Documents: not null, Changes: not null } ||
+            proof.Objects.Any(item => item is null) || !proof.Documents.SequenceEqual(addition.PrepareDocuments) ||
+            proof.NamedServices?.Any(x => x?.Service is not { Addresses: not null, Families: not null, Ports: not null } ||
+                x.Service.Ports.Any(port => port is null)) == true ||
+            proof.NamedIngresses?.Any(x => x is null) == true)
+            throw new InvalidDataException("Release acquisition evidence differs.");
+        InternalAdoptionTakeoverAction.ValidateProof(workload, addition.Member, proof, inputs.Providers.Entries[subject]);
+        return new(ReleaseChange.Create, addition.Member.Provider, proof.Objects.OrderBy(x => x.Role, StringComparer.Ordinal)
+            .Select(x => new ReleaseTarget(x.Role, x.Action switch
+            {
+                AdoptionObjectAction.Create => ReleaseChange.Create,
+                AdoptionObjectAction.Adopt => ReleaseChange.Adopt,
+                _ => throw new InvalidDataException("Unknown acquisition action.")
+            }, proof.Namespace, x.Kind, x.Name, x.Uid)).ToArray());
+    }
+
     WorkloadUpdateReview IWorkloadUpdateDescriber.DescribeUpdate(ManifestRevision revision, DurablePlanningInputs inputs,
         ProviderInput.Workload subject, WorkloadUpdateDocument update, WorkloadUpdateMember member) =>
         Review(InternalDeploymentAction.Resolve(inputs, revision.ApplicationVersion.Value, subject), update, member);
@@ -69,7 +141,19 @@ public sealed class KubernetesWorkloadPlanDescriber : IWorkloadPlanDescriber, IW
             target.ProgressDeadlineSeconds != before.ProgressDeadlineSeconds ||
             delta.Replicas is not null && member.StartReplicas is null && member.Maintenance?.EffectiveReplicas != target.Replicas))
             throw new InvalidDataException("Retained Deployment differs.");
-        return new(preserved ? DeploymentChange.NoChange : rollout ? DeploymentChange.TemplateRollout : DeploymentChange.PatchInPlace, delivery, member.StartReplicas);
+        var review = new WorkloadUpdateReview(preserved ? DeploymentChange.NoChange :
+            rollout ? DeploymentChange.TemplateRollout : DeploymentChange.PatchInPlace, delivery, member.StartReplicas);
+        if (update.Release is null) return review;
+        if (RuntimeIdentityCodec.Target(workload) != new InternalManagedTarget(member.TargetContract, member.TargetFormat, member.TargetPayload))
+            throw new InvalidDataException("Shared Workload target differs.");
+        if (member.CompanionUpdates is { Length: > 0 }) throw new InvalidDataException("Companion review required.");
+        var action = preserved && delta.Replicas is null ? ReleaseChange.Unchanged : ReleaseChange.Update;
+        return review with
+        {
+            ReservedNames = workload.Objects.Where(x => x.Kind != "Deployment").Select(x => (x.Namespace, x.Kind, x.Name)).ToArray(),
+            Release = new(action, Guid.Parse(receipt.Binding.Provider),
+                [new("deployment", action, receipt.Namespace, "Deployment", receipt.Name, receipt.Uid)])
+        };
     }
 
     private static DeliveryChange? Delivery(EffectiveWorkload workload, WorkloadUpdateDocument update, WorkloadUpdateMember member,

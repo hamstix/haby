@@ -571,6 +571,22 @@ enum WorkloadDeliveryEffect {
   WORKLOAD_DELIVERY_EFFECT_REUSE = 1;
   WORKLOAD_DELIVERY_EFFECT_PREPARE = 2;
 }
+enum WorkloadReleaseAction {
+  WORKLOAD_RELEASE_ACTION_UNSPECIFIED = 0;
+  WORKLOAD_RELEASE_ACTION_CREATE = 1;
+  WORKLOAD_RELEASE_ACTION_UPDATE = 2;
+  WORKLOAD_RELEASE_ACTION_DELETE = 3;
+  WORKLOAD_RELEASE_ACTION_UNCHANGED = 4;
+  WORKLOAD_RELEASE_ACTION_ADOPT = 5; // Individual object on initial acquisition only.
+}
+message WorkloadReleaseTarget {
+  string role = 1; WorkloadReleaseAction action = 2;
+  string scope = 3; string kind = 4; string name = 5; optional string identity = 6;
+}
+message WorkloadReleaseReview {
+  WorkloadReleaseAction action = 1; string provider_id = 2;
+  repeated WorkloadReleaseTarget targets = 3;
+}
 message WorkloadReviewItem {
   string component_id = 1; string workload_id = 2; string contract = 3;
   string target_name = 4; string image_reference = 5; repeated string documents = 6;
@@ -578,6 +594,7 @@ message WorkloadReviewItem {
   optional WorkloadDeliveryEffect delivery_effect = 8;
   optional int32 live_replicas = 9;
   optional int32 start_replicas = 10;
+  WorkloadReleaseReview release = 11;
 }
 message WorkloadReview { string status = 1; repeated WorkloadReviewItem items = 2; }
 message DurablePlanSummary {
@@ -1468,6 +1485,8 @@ message WorkloadSubmissionProgress {
   int32 completed = 9;
   int32 total = 10;
   int32 retained_workloads = 12;
+  // Planned removals in this generation. Submission alone is not Applied completion.
+  optional int32 removed_workloads = 13;
 }
 message WorkloadSubmissionReply {
   string outcome = 1;
@@ -1596,6 +1615,8 @@ message GenerationReadinessReply {
   string completion_reason = 15;
   bool retirement_completed = 16;
   int32 retained_workloads = 17;
+  // Planned removals. Completion requires the corresponding Applied and retirement proof.
+  optional int32 removed_workloads = 18;
 }
 
 // Protected operator-admin metadata/revocation only. No shared material delivery RPC.

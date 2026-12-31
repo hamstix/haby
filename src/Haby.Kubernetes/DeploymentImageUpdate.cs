@@ -57,7 +57,9 @@ internal static class DeploymentImageUpdate
             var intent = DeploymentIntents.Decode(intentJson);
             var receipt = DeploymentIntents.DecodeReceipt(receiptJson);
             var unsupported = false;
-            if (previous.ReferenceRemovals is { Count: > 0 } removals)
+            if (previous.ReleaseComposition is not null)
+                unsupported = !WorkloadUpdateInputs.SameReleaseSettings(previous, target);
+            else if (previous.ReferenceRemovals is { Count: > 0 } removals)
             {
                 if (old.ImageReference != next.ImageReference ||
                     !WorkloadUpdateInputs.SameAfterReferenceRemoval(previous.Inputs, target, removals))

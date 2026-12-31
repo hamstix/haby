@@ -69,10 +69,13 @@ Refuse ambiguous or changed evidence. Never silently widen a selector.
 ### 3. Change the release composition (#424)
 
 Allow mixed additions, updates and removals of Components, Workloads, Bindings
-and supported Resources in one Plan without a count limit per release.
+and supported Resources in one Plan and one Commit without a count limit per
+release. Show the same action and exact target for each changed Component in
+both reviews. For example, show `Update` for `api`, `Create` for `consumer` and
+`Delete` for `worker`. Keep the change details from §1 for updated Workloads.
 Adding the first or removing the last Workload is valid. The Application and
-retained Resources can survive without a Workload. Treat a rename as addition
-and retirement. Refuse unresolved physical name collisions.
+retained Resources can survive without a Workload. Treat a Component rename
+as Create and Delete. Refuse unresolved physical name collisions.
 
 Prepare new dependencies and documents, create or adopt new members, update
 changed members and wait for required replacements. Retire only exact owned
@@ -82,10 +85,23 @@ retention or deletion policy as Haby-created objects. The current ownership,
 identity, authorization and dependency guards apply equally to both origins.
 Recorded provenance remains audit evidence. Observation, incomplete adoption
 and Reference never transfer lifecycle ownership. Prior use-only attachments also confer no ownership.
-Keep old delivery until recipients retire, then revoke obsolete
-access and record Applied. Protect peers, unmanaged recipients and
-[export consumers](0073-declarative-resource-exports.md). Preserve prior
-effects for recovery and issue fresh grants on reintroduction.
+Keep old delivery until recipients retire, then revoke obsolete access.
+Protect peers, unmanaged recipients and
+[export consumers](0073-declarative-resource-exports.md). If interrupted,
+resume deletion from the existing operation journal. Verify uncertain effects
+before proceeding. Keep the Component name reserved until deletion and access
+revocation are confirmed.
+
+Remove the installed Component record, its active bindings and its Stop and
+Scale state, release its name and record Applied. A Component is either
+installed or absent. Keep the operation journal and manifest versions for
+audit. Do not keep a retired Component, a separate instance history or a
+restore path.
+
+Adding the same name later is an ordinary Create with a new identity and
+fresh grants. Never reuse old access or let a replay of the earlier Delete
+affect the new Component. Resources follow their own Retain or Delete policy
+under §8. Removing a Component alone never authorizes purging its database.
 
 ### 4. Check first installation before staging credentials (#439)
 

@@ -12,10 +12,15 @@ namespace Haby.PostgreSql.IntegrationTests;
 
 public sealed partial class DurableDeploymentPlanningTests
 {
-    private sealed class ConfiguredSubmissionFixture : IInternalActionHandler, IInternalReadinessHandler, IInternalRecipientObserver,
-        IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner
+    private class ConfiguredSubmissionFixture : IInternalActionHandler, IInternalReadinessHandler, IInternalRecipientObserver,
+        IInternalWorkloadUpdatePlanner, IInternalWorkloadCorrectionPlanner, IInternalRemovalPlanner
     {
         private readonly InternalDeploymentAction adapter = new(null!);
+        public void ValidateRemovalObservation(ConfirmedWorkloadFact fact, DurableActionPayload observation) =>
+            adapter.ValidateRemovalObservation(fact, observation);
+        public Task<DurableActionPayload> ObserveRemovalAsync(InternalActionContext context, WorkloadMaintenanceBaseline? maintenance,
+            WorkloadObjectTarget[] targets, WorkloadUpdateObject[] active, CancellationToken token) =>
+            throw new InvalidOperationException("The catalog fixture does not perform live removal reads.");
         internal int Writes, Reads;
         internal bool LoseResponse;
         internal bool Pending;
@@ -46,6 +51,8 @@ public sealed partial class DurableDeploymentPlanningTests
         public InternalActionContract Contract => adapter.Contract;
         public bool ObservationRecovery => true;
         public bool RequiresRuntimePublication => true;
+        public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+            adapter.DescribeOwnedObject(origin, intent, receipt);
         public InternalManagedTarget? ManagedTarget(InternalActionContext context) => adapter.ManagedTarget(context);
         public IReadOnlyList<ManifestLocalId> PreparationDocuments(InternalActionContext context) => adapter.PreparationDocuments(context);
         public string Prepare(InternalActionContext context) => adapter.Prepare(context);

@@ -91,7 +91,8 @@ public sealed class PostgreSqlReuseVerificationScopes
         var row = await db.DeploymentGenerations.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == deployment && x.Generation == generation, token);
         if (row is null) return true;
         var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
-        if (workloadAdvance && row.InternalEffects && InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph)) return true;
+        if (workloadAdvance && row.InternalEffects &&
+            (InternalResourceStage.IsInitialObservedAcquisition(row.Inputs(), graph) || graph.RetainedResources.Count != 0)) return true;
         return graph.ReusedResources.Any(x => graph.Acquisitions.Resource(x.Resource).GroupId is not null);
     }
 
@@ -200,7 +201,10 @@ public sealed class PostgreSqlReuseVerificationScopes
             var refreshPins = new HashSet<(ProviderInstanceId, ProviderConfigurationRevisionNumber)>();
             var groups = groupProofs ?? new GroupProofs();
             var groupMembers = new Dictionary<Guid, AcceptedOperation[]>();
-            foreach (var reuse in graph.ReusedResources.OrderBy(x => x.Resource.Value, StringComparer.Ordinal))
+            // An omitted Adopted group is still owned. Use its original Provider and
+            // complete receipt for live verification, never an unrelated target alias.
+            var retained = internalResourceStage ? graph.RetainedResources : [];
+            foreach (var reuse in graph.ReusedResources.Concat(retained).OrderBy(x => x.Resource.Value, StringComparer.Ordinal))
             {
                 var verified = directFacts?.Members.SingleOrDefault(item => item.Admission.Management.Id == reuse.ManagementId);
                 if (directFacts is not null && verified is null) return null;
@@ -212,7 +216,11 @@ public sealed class PostgreSqlReuseVerificationScopes
                 var admitted = verified?.Admission ?? await DirectResourceAdmission.ReadAsync(db, managed, token);
                 var directPin = admitted.Inputs.Owned.Provider;
                 var directProvider = verified?.Provider ?? await admitted.ReadProviderAsync(db, codecs, token);
-                if (directProvider is null || !ResourceContinuity.SameProviderScope(directPin, inputs.Providers.Resource(reuse.Resource)))
+                var reservation = retained.Contains(reuse);
+                if (directProvider is null || reservation && (managed.Authority != ResourceLifecycleAuthority.Provisioned ||
+                        inputs.Providers.Declaration.Spec.Resources.ContainsKey(reuse.Resource) ||
+                        admitted.Inputs.Owned.Acquisition.Mode is not (ResourceAcquisitionMode.Provision or ResourceAcquisitionMode.Adopt)) ||
+                    !reservation && !ResourceContinuity.SameProviderScope(directPin, inputs.Providers.Resource(reuse.Resource)))
                     return null;
                 fields.Add(admitted.Fact.Fingerprint); fields.Add(managed.AdmissionJson);
                 fields.AddRange([directPin.Instance.ToString(), directProvider.Configuration.ShapeId,
@@ -231,7 +239,9 @@ public sealed class PostgreSqlReuseVerificationScopes
                     members = await admitted.ReadGroupAsync(db, token);
                     groupMembers.Add(receipt.Id, members);
                 }
-                var target = inputs.Providers.Resource(reuse.Resource);
+                if (reservation && (managed.Origin != ResourceOrigin.Adopted ||
+                    members.Any(member => !retained.Any(item => item.Resource == member.Node.ResourceId)))) return null;
+                var target = reservation ? pinned : inputs.Providers.Resource(reuse.Resource);
                 if (!ResourceContinuity.SameProviderScope(pinned, target)) return null;
                 if (pinned.Configuration != target.Configuration)
                 {
@@ -243,6 +253,7 @@ public sealed class PostgreSqlReuseVerificationScopes
                     }
                 }
                 var replacement = inputs.Configuration!.Connections.SingleOrDefault(item => item.Replacement?.Receipt == receipt.Id)?.Replacement;
+                if (reservation && replacement is not null) return null;
                 if (replacement is not null) fields.Add(replacement.Candidate.Id.ToString());
                 originals.Add(new(key, admitted.Operation(node), receipt, members,
                     pinned.Configuration == target.Configuration && replacement is null ? null : target, replacement?.Candidate));

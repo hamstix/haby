@@ -35,6 +35,22 @@ public sealed partial class DurableDeploymentPlanningTests
         CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, resourceBaseline: true);
 
     [Fact]
+    public Task Public_first_workload_adds_a_database_to_the_current_resource_baseline() =>
+        CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, resourceBaseline: true, addDatabase: true);
+
+    [Fact]
+    public Task Public_last_workload_retains_the_final_database_until_reuse() =>
+        CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, removeLast: true, omitDatabase: true);
+
+    [Fact]
+    public Task Public_last_workload_retires_and_returns_without_any_Resource() =>
+        CheckSelfContainedImageUpdateAsync(pendingRound: false, removeLast: true);
+
+    [Fact]
+    public Task Public_last_workload_removal_keeps_the_resource_and_installed_access_until_retirement() =>
+        CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, removeLast: true);
+
+    [Fact]
     public Task Public_image_update_pending_round_preserves_current_authority_and_completes() => CheckSelfContainedImageUpdateAsync(pendingRound: true);
 
     [Fact]
@@ -44,15 +60,29 @@ public sealed partial class DurableDeploymentPlanningTests
     public Task Public_resource_terminal_reader_batches_one_and_ten_exact_members() =>
         CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, resourceWidth: 10);
 
-    private async Task CheckSelfContainedImageUpdateAsync(bool pendingRound, int factWidth = 1, bool withResource = false, int resourceWidth = 1, bool resourceBaseline = false)
+    [Fact]
+    public Task Public_release_adds_an_independent_database_and_retains_it_on_peer_withdrawal() =>
+        CheckSelfContainedImageUpdateAsync(pendingRound: false, withResource: true, managedPeer: true);
+
+    private async Task CheckSelfContainedImageUpdateAsync(bool pendingRound, int factWidth = 1, bool withResource = false, int resourceWidth = 1, bool resourceBaseline = false, bool removeLast = false, bool managedPeer = false, bool addDatabase = false, bool omitDatabase = false)
     {
         SupersededGenerationReads.VerifyDetector();
         VerifyFrozenAcquisition();
         var history = new SupersededGenerationReads { MeasureRows = true };
-        await using var kubernetes = new WorkloadPlanAbsenceFixture();
+        AdjustableTimeProvider? releaseClock = null;
+        var expireDuringRead = false;
+        await using var kubernetes = new WorkloadPlanAbsenceFixture(removeLast ? context =>
+        {
+            if (expireDuringRead && context.Request.Path.StartsWithSegments("/apis/apps/v1/namespaces/test/deployments"))
+            {
+                expireDuringRead = false;
+                releaseClock!.Advance(TimeSpan.FromDays(1));
+            }
+            return Task.FromResult(false);
+        } : null);
         await kubernetes.StartAsync();
-        var create = new ConfiguredSubmissionFixture { DistinctOwnedUids = factWidth > 1 };
-        var identity = new IdentityFixture();
+        var create = new ConfiguredSubmissionFixture { DistinctOwnedUids = factWidth > 1 || removeLast || managedPeer };
+        var identity = new IdentityFixture { DistinctAccounts = removeLast || managedPeer };
         var update = new UpdateSubmissionFixture();
         JsonNode? manifest = null;
         string? environmentKey = null;
@@ -60,6 +90,8 @@ public sealed partial class DurableDeploymentPlanningTests
             actualKubernetesProbe: kubernetes.CheckFixtureBindingAsync, configureManifest: envelope =>
             {
                 if (factWidth == 1) ConfiguredDocuments(envelope);
+                if (omitDatabase)
+                    envelope["manifest"]!["spec"]!["resources"]!["db"]!["lifecycle"] = JsonNode.Parse("""{"deletionPolicy":"retain"}"""u8);
                 if (resourceWidth > 1)
                 {
                     var resources = envelope["manifest"]!["spec"]!["resources"]!.AsObject();
@@ -124,6 +156,15 @@ public sealed partial class DurableDeploymentPlanningTests
                         .Select(row => row.Id).ToArrayAsync()).Append(oldPlan).ToHashSet();
                     request.Precondition = PlanningPrecondition.ExpectedGeneration;
                     request.ExpectedGeneration = 2;
+                    if (addDatabase)
+                    {
+                        var resources = manifest["manifest"]!["spec"]!["resources"]!.AsObject();
+                        var peer = resources["db"]!.DeepClone();
+                        peer["properties"]!["name"] = "haby424_" + Guid.NewGuid().ToString("N");
+                        peer["lifecycle"] = JsonNode.Parse("""{"deletionPolicy":"retain"}"""u8);
+                        resources.Add("db-b", peer);
+                        request.Reference = Reference(await ImportUpdate(services, manifest, "first-with-database"));
+                    }
                     history.MeasureResourceGroupProof = true;
                     history.MinimumGeneration = 2;
                     history.Phase = "Plan";
@@ -132,6 +173,12 @@ public sealed partial class DurableDeploymentPlanningTests
                 Assert.Equal(PlanningStatus.Planned, plan.Status);
                 if (resourceBaseline)
                 {
+                    if (addDatabase)
+                    {
+                        Assert.Equal("db", Assert.Single(plan.Plan.ReusedResources).ResourceId);
+                        Assert.Single(plan.Plan.Operations);
+                        Assert.Empty(plan.Plan.RetainedResources);
+                    }
                     history.Phase = "Check";
                     Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.Plan.PlanId })).Status);
                     history.Phase = "Commit";
@@ -158,6 +205,11 @@ public sealed partial class DurableDeploymentPlanningTests
             return;
         }
         if (resourceBaseline) history.ResetInitialExpiryObservation();
+        if (removeLast)
+        {
+            releaseClock = new();
+            releaseClock.Advance(DateTimeOffset.UtcNow - releaseClock.GetUtcNow());
+        }
         await using var host = StartHost(scenario.Connection);
         await OperatorTestCredentials.StartWithIssuedOperatorAsync(host);
         using var channel = GrpcChannel.ForAddress(host.Urls.Single());
@@ -193,11 +245,583 @@ public sealed partial class DurableDeploymentPlanningTests
             await Complete(client, new() { DeploymentId = committed.Commit.DeploymentId, Generation = 4 }, "later");
             var historical = await client.WaitGenerationAsync(new() { DeploymentId = committed.Commit.DeploymentId, Generation = 3, RequestId = "initial" });
             Assert.True(historical.Replayed && historical.OriginalRequestApplied && !historical.CurrentApplied, historical.CompletionReason);
+            if (addDatabase)
+            {
+                var current = await catalog.CurrentResourceManagement.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+                Assert.Equal(new[] { "db", "db-b" }, current.Select(row => row.Resource));
+                Assert.Equal(new long[] { 1, 3 }, current.Select(row => row.SourceGeneration));
+                var permission = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(
+                    host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>(),
+                    permission.BindingId, permission.RevisionId, default));
+            }
             Assert.Equal(1, create.Writes);
             Assert.Equal(1, update.Writes);
             return;
         }
         await using var importer = InternalServices(scenario.Connection, scenario.Time);
+        if (managedPeer)
+        {
+            var factory = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            var application = manifest!["manifest"]!["metadata"]!["id"]!.GetValue<string>();
+            var spec = manifest["manifest"]!["spec"]!;
+            var resources = spec["resources"]!.AsObject();
+            var components = spec["components"]!.AsObject();
+            var peer = resources["db"]!.DeepClone();
+            peer["properties"]!["name"] = "haby424_" + Guid.NewGuid().ToString("N");
+            peer["lifecycle"] = JsonNode.Parse("""{"deletionPolicy":"retain"}"""u8);
+            resources.Add("db-b", peer);
+            components.Add("peer", components["api"]!.DeepClone());
+            var image = components["api"]!["workloads"]!["main"]!["properties"]!["image"]!;
+            image["reference"] = "registry.example/app:v2";
+            var path = $"/apis/apps/v1/namespaces/test/deployments/{application}-peer-main";
+            var accountPath = $"/api/v1/namespaces/test/serviceaccounts/{application}-peer-main-runtime";
+            kubernetes.ExpectMissing(path);
+            kubernetes.ExpectMissing(accountPath);
+            await using var initial = await factory.CreateDbContextAsync();
+            var original = await initial.ResourceManagementHeads.AsNoTracking().SingleAsync();
+            var originalGrant = await initial.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            var added = await TransitionAsync(1, "introduce-peer");
+            var database = Assert.Single(added.Operations).TargetName;
+            Assert.Empty(added.RetainedResources);
+            async Task<long> OidAsync()
+            {
+                await using var catalog = new NpgsqlConnection(scenario.Connection);
+                await catalog.OpenAsync();
+                await using var lookup = new NpgsqlCommand("SELECT oid::bigint FROM pg_database WHERE datname = @name", catalog);
+                lookup.Parameters.AddWithValue("name", database);
+                return Assert.IsType<long>(await lookup.ExecuteScalarAsync());
+            }
+            var oid = await OidAsync();
+            Assert.True(oid > 0);
+            await using var installed = await factory.CreateDbContextAsync();
+            var current = await installed.ResourceManagementHeads.AsNoTracking().OrderBy(row => row.Resource).ToArrayAsync();
+            Assert.Equal(new[] { "db", "db-b" }, current.Select(row => row.Resource));
+            Assert.Equal(original.Management, current[0].Management);
+            var departing = await installed.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "peer");
+            var binding = await installed.RuntimeIdentityBindings.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == departing.Id);
+            var grant = await installed.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.BindingId == binding.Id);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            var account = RuntimeIdentityCodec.Receipt((await installed.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.Role == RuntimeIdentityCodec.Role && row.ManagedWorkloadId == departing.Id)).Payload);
+            await StageRemovalAsync(installed, kubernetes, account);
+            Assert.True(resources.Remove("db-b"));
+            Assert.True(components.Remove("peer"));
+            kubernetes.AcceptWithdrawal = true;
+            var retained = await TransitionAsync(2, "retain-peer");
+            Assert.Empty(retained.Operations);
+            Assert.Equal("db-b", Assert.Single(retained.RetainedResources).ResourceId);
+            kubernetes.AssertWithdrawal(path, accountPath);
+            Assert.Equal(oid, await OidAsync());
+            await using var after = await factory.CreateDbContextAsync();
+            Assert.Equal(current.Select(row => row.Management), await after.ResourceManagementHeads.AsNoTracking()
+                .OrderBy(row => row.Resource).Select(row => row.Management).ToArrayAsync());
+            Assert.Equal("api", (await after.ManagedWorkloads.AsNoTracking().SingleAsync()).Component);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, originalGrant.BindingId, originalGrant.RevisionId, default));
+            Assert.Equal(2, create.Writes);
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            Assert.Equal(1, update.Writes);
+            image["reference"] = "registry.example/app:v3";
+            var later = await TransitionAsync(3, "update-with-retained-peer");
+            Assert.Empty(later.Operations);
+            Assert.Equal(Assert.Single(retained.RetainedResources), Assert.Single(later.RetainedResources));
+            Assert.Equal(oid, await OidAsync());
+            kubernetes.AssertWithdrawal(path, accountPath);
+            Assert.Equal(2, update.Writes);
+            Assert.Equal(2, create.Writes);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, originalGrant.BindingId, originalGrant.RevisionId, default));
+
+            kubernetes.NextWithdrawal(path, accountPath);
+            resources.Add("db-b", peer);
+            components.Add("peer", components["api"]!.DeepClone());
+            var returned = await TransitionAsync(4, "return-managed-peer");
+            Assert.Empty(returned.Operations);
+            Assert.Empty(returned.RetainedResources);
+            var reused = returned.ReusedResources.Single(item => item.ResourceId == "db-b");
+            Assert.True(reused.Reintroduced);
+            Assert.Equal(2, reused.SourceGeneration);
+            Assert.Equal(oid, await OidAsync());
+            await using var reinstalled = await factory.CreateDbContextAsync();
+            Assert.Equal(current.Select(row => row.Management), await reinstalled.ResourceManagementHeads.AsNoTracking()
+                .OrderBy(row => row.Resource).Select(row => row.Management).ToArrayAsync());
+            var replacement = await reinstalled.ManagedWorkloads.AsNoTracking().SingleAsync(row => row.Component == "peer");
+            Assert.NotEqual(departing.Id, replacement.Id);
+            var fresh = await reinstalled.RuntimeIdentityBindings.AsNoTracking().SingleAsync(row => row.ManagedWorkloadId == replacement.Id);
+            Assert.NotEqual(binding.Id, fresh.Id);
+            var freshGrant = await reinstalled.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(row => row.BindingId == fresh.Id);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, fresh.Id, freshGrant.RevisionId, default));
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, originalGrant.BindingId, originalGrant.RevisionId, default));
+            Assert.Equal(2, update.Writes);
+            Assert.Equal(3, create.Writes);
+            kubernetes.AssertWithdrawal();
+
+            var priorRow = await reinstalled.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == 4);
+            var priorGraph = DurableOperationGraphCodec.Decode(priorRow.GraphJson);
+            var targetRow = await reinstalled.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == 5);
+            var targetGraph = DurableOperationGraphCodec.Decode(targetRow.GraphJson);
+            bool Matches(DurableOperationGraph candidate) => InternalResourceStage.MatchesProvisionedRelease(
+                priorRow.Inputs(), priorGraph, targetRow.Inputs(), candidate);
+            Assert.True(Matches(targetGraph));
+            var selected = targetGraph.ReusedResources.Single(item => item.Reintroduced);
+            foreach (var changed in new[]
+            {
+                selected with { ManagementId = Guid.CreateVersion7() },
+                selected with { SourceGeneration = 3 },
+                selected with { EvidenceFingerprint = new string('A', 64) },
+                selected with { Reintroduced = false }
+            })
+            {
+                var swapped = new DurableOperationGraph(targetGraph.Nodes,
+                    targetGraph.ReusedResources.Select(item => item == selected ? changed : item), targetGraph.Baseline)
+                    { Acquisitions = targetGraph.Acquisitions }.WithWorkloadUpdate(targetGraph.WorkloadUpdate!);
+                Assert.False(Matches(swapped));
+            }
+            image["reference"] = "registry.example/app:v4";
+            var steady = await TransitionAsync(5, "after-managed-return");
+            Assert.Empty(steady.Operations);
+            Assert.Empty(steady.RetainedResources);
+            Assert.All(steady.ReusedResources, item => Assert.False(item.Reintroduced));
+            Assert.Equal(oid, await OidAsync());
+            Assert.Equal(3, create.Writes);
+            Assert.Equal(3, update.Writes);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeAsync(factory, fresh.Id, freshGrant.RevisionId, default));
+            Assert.Null(await RuntimePublicationAuthorization.AuthorizeAsync(factory, binding.Id, grant.RevisionId, default));
+            kubernetes.AssertWithdrawal();
+            return;
+
+            async Task<DurablePlanSummary> TransitionAsync(long expected, string version)
+            {
+                var revision = await ImportUpdate(importer, manifest, version);
+                var result = await client.CreatePlanAsync(new()
+                {
+                    EnvironmentId = environmentKey, Reference = Reference(revision),
+                    Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = expected
+                });
+                Assert.True(result.Status == PlanningStatus.Planned, $"G{expected + 1} {result.Status}");
+                var plan = result.Plan;
+                Assert.Equal(expected >= 4 ? 2 : 1, plan.ReusedResources.Count);
+                Assert.False(plan.ReusedResources.Single(item => item.ResourceId == "db").Reintroduced);
+                Assert.Equal(PlanningStatus.Current, (await client.CheckPlanAsync(new() { PlanId = plan.PlanId })).Status);
+                var accepted = await client.CommitPlanAsync(new() { PlanId = plan.PlanId });
+                Assert.Equal(CommitStatus.Committed, accepted.Status);
+                Assert.Equal(plan.WorkloadDescription, accepted.DesiredGeneration.WorkloadDescription);
+                Assert.Equal(accepted.Commit, (await client.CommitPlanAsync(new() { PlanId = plan.PlanId })).Commit);
+                await using (var read = await factory.CreateDbContextAsync())
+                await using (var scope = await read.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+                {
+                    var desired = await read.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == expected + 1);
+                    if (expected == 1)
+                    {
+                        await scope.CreateSavepointAsync("before_head_fault");
+                        Assert.Equal(1, await read.Database.ExecuteSqlRawAsync(
+                            "DELETE FROM resource_management_heads WHERE resource_local_id = 'db-b'"));
+                        await Assert.ThrowsAsync<InvalidDataException>(() =>
+                            InternalGenerationAuthority.RequireStageAsync(read, desired, default));
+                        await scope.RollbackToSavepointAsync("before_head_fault");
+                    }
+                    var staged = await InternalGenerationAuthority.RequireStageAsync(read, desired, default);
+                    await InternalGenerationAuthority.RequireCurrentStageRightsAsync(read, staged, default,
+                        DurableOperationGraphCodec.Decode(staged.GraphJson));
+                    Assert.False(await read.DeploymentExecutions.AnyAsync(row => row.Generation == expected + 1));
+                    await scope.RollbackAsync();
+                }
+                var target = new GenerationRequest { DeploymentId = accepted.Commit.DeploymentId, Generation = expected + 1 };
+                var execution = await client.ExecuteGenerationAsync(target);
+                Assert.True(execution.Status == GenerationExecutionStatus.ResourcesReady,
+                    $"G{target.Generation} {execution.Status}/{execution.StopOutcome} " +
+                    $"{execution.Progress?.Completed}/{execution.Progress?.Total} stopped={execution.HasStoppedOperationId}");
+                Assert.NotNull(execution.Progress);
+                Assert.Equal(expected, execution.Progress.AppliedGeneration);
+                Assert.Equal(execution.ExecutionId, (await client.ExecuteGenerationAsync(target)).ExecutionId);
+                if (expected == 1)
+                {
+                    await using var prior = await factory.CreateDbContextAsync();
+                    var initial = await prior.DeploymentGenerations.AsNoTracking().SingleAsync(row => row.Generation == 1);
+                    await InternalGenerationAuthority.RequireReadAsync(prior, initial, default);
+                    Assert.Null(prior.Database.CurrentTransaction);
+                }
+                var submitted = await client.SubmitGenerationAsync(target);
+                Assert.True(submitted.Outcome == "submitted", $"{submitted.Outcome}/{submitted.Stage}/{submitted.Reason}");
+                var applied = await client.WaitGenerationAsync(new()
+                    { DeploymentId = target.DeploymentId, Generation = target.Generation, RequestId = version });
+                Assert.True(applied.CurrentApplied && applied.CurrentReady, applied.CompletionReason);
+                return plan;
+            }
+        }
+        if (removeLast)
+        {
+            var factory = host.Services.GetRequiredService<IDbContextFactory<ManifestCatalogDbContext>>();
+            await using var before = await factory.CreateDbContextAsync();
+            var member = await before.ManagedWorkloads.AsNoTracking().SingleAsync();
+            var binding = await before.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+            var permission = await before.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            var database = await before.ResourceManagementHeads.AsNoTracking().SingleOrDefaultAsync();
+            async Task CheckResourceAsync(ManifestCatalogDbContext catalog)
+            {
+                var current = await catalog.ResourceManagementHeads.AsNoTracking().SingleOrDefaultAsync();
+                if (withResource)
+                {
+                    Assert.NotNull(database);
+                    Assert.NotNull(current);
+                    Assert.Equal(("db", database.Management), (current.Resource, current.Management));
+                }
+                else Assert.Null(current);
+            }
+            Assert.Equal(("api", "main"), (member.Component, member.Workload));
+            Assert.Equal(member.Id, binding.ManagedWorkloadId);
+            Assert.Equal(binding.Id, permission.BindingId);
+            if (withResource) Assert.Equal("db", Assert.IsType<ResourceManagementHeadRow>(database).Resource);
+            else Assert.Null(database);
+            var counts = (await before.ActionIntents.CountAsync(), await before.DurableOperationAttempts.CountAsync(),
+                create.Writes, identity.Writes, update.Writes);
+            var account = RuntimeIdentityCodec.Receipt((await before.OwnedObjects.AsNoTracking().SingleAsync(row =>
+                row.Role == RuntimeIdentityCodec.Role && row.ManagedWorkloadId == member.Id)).Payload);
+            var (controller, _) = await StageRemovalAsync(before, kubernetes, account);
+            var paths = new[] { $"/apis/apps/v1/namespaces/test/deployments/{controller.Name}",
+                $"/api/v1/namespaces/test/serviceaccounts/{account.Intent.Name}" }.ToDictionary(path => path, kubernetes.NamedReads);
+            var only = manifest!.DeepClone();
+            Assert.True(only["manifest"]!["spec"]!.AsObject().Remove("components"));
+            if (omitDatabase) Assert.True(only["manifest"]!["spec"]!.AsObject().Remove("resources"));
+            var revision = await ImportUpdate(importer, only, "after-last-workload");
+            var proposal = await client.CreatePlanAsync(new()
+            {
+                EnvironmentId = environmentKey, Reference = Reference(revision),
+                Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = scenario.Commit.Generation.Value
+            });
+            await using var after = await factory.CreateDbContextAsync();
+            var owner = await after.ApplicationDeployments.AsNoTracking().SingleAsync();
+            Assert.Equal(scenario.Commit.Generation.Value, owner.DesiredGeneration);
+            Assert.Equal(owner.DesiredGeneration, owner.AppliedGeneration);
+            Assert.Equal(member.Id, (await after.ManagedWorkloads.AsNoTracking().SingleAsync()).Id);
+            var existing = await after.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+            Assert.Equal((binding.Id, binding.ConcurrencyToken, "Prepared"), (existing.Id, existing.ConcurrencyToken, existing.Status));
+            var live = await after.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+            Assert.Equal((permission.Id, permission.ConcurrencyToken, "Published"), (live.Id, live.ConcurrencyToken, live.Status));
+            await CheckResourceAsync(after);
+            Assert.Equal(counts, (await after.ActionIntents.CountAsync(), await after.DurableOperationAttempts.CountAsync(),
+                create.Writes, identity.Writes, update.Writes));
+            // A missing next Desired row cannot hide the current Applied Workload.
+            var pending = new ApplicationDeploymentRow
+            {
+                Id = owner.Id, AppliedGeneration = owner.AppliedGeneration, DesiredGeneration = owner.DesiredGeneration + 1
+            };
+            Assert.True(await PostgreSqlDurableDeploymentPlanner.HasWorkloadBaselineAsync(after, pending, default));
+            Assert.Equal(PlanningStatus.Planned, proposal.Status);
+            var row = await after.DurablePlans.AsNoTracking().SingleAsync(item => item.Id == Guid.Parse(proposal.Plan.PlanId));
+            if (!row.InternalEffects)
+            {
+                // A Resource-only proposal cannot silently replace an installed Workload.
+                var checkedPlan = await client.CheckPlanAsync(new() { PlanId = proposal.Plan.PlanId });
+                var rejected = await client.CommitPlanAsync(new() { PlanId = proposal.Plan.PlanId });
+                await using var verify = await factory.CreateDbContextAsync();
+                var current = await verify.ApplicationDeployments.AsNoTracking().SingleAsync();
+                Assert.True(checkedPlan.Status != PlanningStatus.Current && rejected.Status == CommitStatus.UnsupportedShape &&
+                    current.DesiredGeneration == owner.DesiredGeneration && current.AppliedGeneration == owner.AppliedGeneration,
+                    $"Resource-only path: check={checkedPlan.Status}, commit={rejected.Status}, desiredChanged={current.DesiredGeneration != owner.DesiredGeneration}, appliedChanged={current.AppliedGeneration != owner.AppliedGeneration}");
+            }
+            Assert.True(row.InternalEffects);
+            var graph = DurableOperationGraphCodec.Decode(row.GraphJson);
+            Assert.Empty(graph.Nodes);
+            if (omitDatabase)
+            {
+                Assert.Equal("db", Assert.Single(proposal.Plan.RetainedResources).ResourceId);
+                Assert.Equal(database!.Management, Assert.Single(graph.RetainedResources).ManagementId);
+                Assert.Empty(graph.ReusedResources);
+            }
+            else if (withResource) Assert.Equal("db", Assert.Single(graph.ReusedResources).Resource.Value);
+            else Assert.Empty(graph.ReusedResources);
+            var change = Assert.IsType<WorkloadUpdateInventory>(graph.WorkloadUpdate).Document;
+            Assert.Empty(change.Members);
+            // Detached projection of this Plan as a later Applied source. Resource evidence alone
+            // cannot prove that the name is free for introduction, even with zero declared targets.
+            var previousState = Assert.IsType<AppliedResourceState>(await DirectResourceAdmission.ReadAppliedStateAsync(after, owner, default));
+            var withdrawn = new DeploymentGenerationRow
+            {
+                InternalEffects = true, DeploymentId = owner.Id, Generation = change.TargetGeneration, PlanId = row.Id,
+                Presence = previousState.Source.Presence, EnvironmentRecordId = row.EnvironmentRecordId, EnvironmentKey = row.EnvironmentKey,
+                ApplicationRecordId = row.ApplicationRecordId, RevisionNumber = row.RevisionNumber, SnapshotFormatVersion = row.SnapshotFormatVersion,
+                ProviderInputsJson = row.ProviderInputsJson, GraphJson = row.GraphJson, ConfigurationJson = row.ConfigurationJson,
+                Fingerprint = row.Fingerprint, AcceptedAt = row.CreatedAt, ActorId = row.ActorId
+            };
+            var readyProof = new ResourcesReadyCheckpoint(Guid.CreateVersion7(), owner.Id, withdrawn.Generation, row.Fingerprint,
+                row.CreatedAt, omitDatabase ? previousState.Proof.Resources.Select(item => new ResourceReadyResult(
+                    item.Resource, item.ManagementId, item.SourceGeneration, item.SourceFingerprint, true, false, item.Operations)) :
+                    previousState.Proof.Resources);
+            var readyJson = ResourcesReadyCheckpointCodec.Encode(readyProof);
+            var readyRow = new GenerationStageCheckpointRow
+            {
+                Id = readyProof.Id, DeploymentId = owner.Id, Generation = withdrawn.Generation, Stage = ResourcesReadyCheckpoint.Stage,
+                FormatVersion = ResourcesReadyCheckpoint.FormatVersion, InputFingerprint = row.Fingerprint,
+                EvidenceJson = readyJson, EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(readyJson), ConfirmedAt = row.CreatedAt
+            };
+            var emptyInputs = withdrawn.Inputs();
+            // The accepted last-removal graph must keep the Workload stage visible.
+            // These are wire projections only, not a successful release execution.
+            var lastGeneration = PostgreSqlDurableDesiredStateCommitter.ToDesiredGeneration(withdrawn,
+                ApplicationDeploymentId.Parse(owner.Id.ToString()), DeploymentGeneration.Create(withdrawn.Generation));
+            Assert.True(ManifestOperatorService.HasWorkloadStage(lastGeneration));
+            Assert.False(ManifestOperatorService.HasWorkloadStage(lastGeneration with { Graph = previousState.Graph }));
+            var planned = change.Release!.RemovedWorkloads;
+            var progress = new Haby.Application.WorkloadSubmissionProgress(owner.Id.ToString(), withdrawn.Generation,
+                withdrawn.Generation, previousState.Source.Generation, "notSubmitted", readyRow.Id, null, []);
+            var observation = new GenerationReadinessResult(GenerationReadinessOutcome.Observed, "last-removal");
+            Assert.False(ManifestOperatorService.SubmissionSummary(progress).HasRemovedWorkloads);
+            Assert.False(ManifestOperatorService.ObservationReply(observation).HasRemovedWorkloads);
+            Assert.Equal(1, ManifestOperatorService.SubmissionSummary(progress with { RemovedWorkloads = planned }).RemovedWorkloads);
+            var pendingReply = ManifestOperatorService.ObservationReply(observation with { RemovedWorkloads = planned });
+            Assert.Equal(1, pendingReply.RemovedWorkloads);
+            Assert.False(pendingReply.CurrentApplied || pendingReply.RetirementCompleted || pendingReply.HasRetirementId);
+            Assert.Null(DirectResourceAdmission.ReadCompletedState(withdrawn, emptyInputs, graph, (readyRow, readyProof), null));
+            Assert.Null(DirectResourceAdmission.ReadCompletedState(withdrawn, emptyInputs, graph, (readyRow, readyProof), previousState.Roster));
+            // Model only the already verified anchor links consumed by this projection.
+            // No checkpoint is persisted and this is not a retirement or vacancy proof.
+            var link = previousState.Completion! with
+            {
+                Id = Guid.CreateVersion7(), Generation = withdrawn.Generation, Plan = row.Id, InputFingerprint = row.Fingerprint,
+                InventoryHash = graph.WorkloadUpdate!.Fingerprint, PriorApplied = change.BaselineGeneration,
+                ResourcesReady = readyRow.Id, ResourcesHash = readyRow.EvidenceFingerprint, At = row.CreatedAt, Publications = []
+            };
+            var linkedJson = System.Text.Json.JsonSerializer.Serialize(link, InitialCompletionMetadata.Default.InitialCompletionProof);
+            var anchor = new GenerationStageCheckpointRow
+            {
+                Id = link.Id, DeploymentId = owner.Id, Generation = withdrawn.Generation, Stage = InitialRetirementCompletion.Stage,
+                AppliedMemberCount = 0, FormatVersion = 2, InputFingerprint = row.Fingerprint, EvidenceJson = linkedJson,
+                EvidenceFingerprint = ResourcesReadyCheckpointCodec.Hash(linkedJson), ConfirmedAt = row.CreatedAt
+            };
+            Assert.Throws<InvalidDataException>(() => AppliedMemberFacts.ReadRoster(withdrawn, emptyInputs, anchor, [], [member]));
+            var emptyRoster = AppliedMemberFacts.ReadRoster(withdrawn, emptyInputs, anchor, [], []);
+            var empty = Assert.IsType<AppliedResourceState>(DirectResourceAdmission.ReadCompletedState(withdrawn, emptyInputs, graph,
+                (readyRow, readyProof), emptyRoster));
+            Assert.Equal(link.Id, empty.Completion!.Id);
+            Assert.Empty(empty.Roster!.Managed);
+            var returning = previousState.Inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>().ToArray();
+            var returningComposition = WorkloadComposition.Compare(empty.Inputs.Providers.Entries.Keys.OfType<ProviderInput.Workload>(),
+                [], returning, returning);
+            Assert.Equal(Assert.Single(returning), Assert.Single(returningComposition.Added));
+            Assert.Empty(returningComposition.Shared);
+            Assert.Empty(returningComposition.Removed);
+            anchor.EvidenceFingerprint = readyRow.EvidenceFingerprint;
+            Assert.Throws<InvalidDataException>(() => AppliedMemberFacts.ReadRoster(withdrawn, emptyInputs, anchor, [], []));
+            var deleted = Assert.Single(proposal.Plan.WorkloadDescription.Items);
+            Assert.Equal(WorkloadReleaseAction.Delete, deleted.Release.Action);
+            Assert.Equal(new[] { "deployment", "runtime-identity" }, deleted.Release.Targets.Select(item => item.Role));
+            Assert.Equal(new[] { controller.Uid, account.Uid }, deleted.Release.Targets.Select(item => item.Identity));
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 1);
+            Assert.Equal(proposal.Plan.WorkloadDescription, (await client.GetPlanAsync(new() { PlanId = proposal.Plan.PlanId })).Plan.WorkloadDescription);
+            Assert.Empty(change.Release!.Added);
+            Assert.Equal(member.Id, Assert.Single(change.Release.Removed).ManagedIdentity);
+            Assert.Equal(permission.Id, Assert.Single(change.ObsoletePublications).Permission);
+            Assert.Empty(change.RetainedPublications);
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 2);
+            var revalidated = await client.CheckPlanAsync(new() { PlanId = proposal.Plan.PlanId });
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 3);
+            kubernetes.RemovalNamespace = "replacement";
+            var staleCommit = await client.CommitPlanAsync(new() { PlanId = proposal.Plan.PlanId });
+            Assert.Equal(CommitStatus.PlanStale, staleCommit.Status);
+            Assert.Equal(CommitPlanStaleReason.FrozenInputsChanged, staleCommit.StaleReason);
+            kubernetes.RemovalNamespace = "scope-uid";
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 4);
+            expireDuringRead = true;
+            var expired = await client.CheckPlanAsync(new() { PlanId = proposal.Plan.PlanId });
+            Assert.False(expireDuringRead);
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 5);
+            Assert.Equal(PlanningStatus.Expired, expired.Status);
+            var fresh = await client.CreatePlanAsync(new()
+            {
+                EnvironmentId = environmentKey, Reference = Reference(revision),
+                Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = scenario.Commit.Generation.Value
+            });
+            Assert.Equal(PlanningStatus.Planned, fresh.Status);
+            Assert.NotEqual(proposal.Plan.PlanId, fresh.Plan.PlanId);
+            Assert.Equal(proposal.Plan.WorkloadDescription, fresh.Plan.WorkloadDescription);
+            var commitRequest = new PlanRequest { PlanId = fresh.Plan.PlanId };
+            var acceptedLast = await client.CommitPlanAsync(commitRequest);
+            Assert.Equal(CommitStatus.Committed, acceptedLast.Status);
+            Assert.Equal(fresh.Plan.WorkloadDescription, acceptedLast.DesiredGeneration.WorkloadDescription);
+            Assert.Equal(owner.DesiredGeneration + 1, acceptedLast.Commit.Generation);
+            Assert.Equal(owner.Id.ToString(), acceptedLast.Commit.DeploymentId);
+            Assert.Equal(acceptedLast.Commit, (await client.CommitPlanAsync(commitRequest)).Commit);
+            foreach (var (path, reads) in paths) kubernetes.AssertNamedReads(path, reads + 7);
+            Assert.Equal(PlanningStatus.Current, revalidated.Status);
+            await using var final = await factory.CreateDbContextAsync();
+            await using var snapshot = await final.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(final, binding.Id, permission.RevisionId, default));
+            await CheckResourceAsync(final);
+            Assert.Equal(counts, (await final.ActionIntents.CountAsync(), await final.DurableOperationAttempts.CountAsync(),
+                create.Writes, identity.Writes, update.Writes));
+            var installed = await final.ApplicationDeployments.AsNoTracking().SingleAsync();
+            Assert.Equal((acceptedLast.Commit.Generation, owner.AppliedGeneration), (installed.DesiredGeneration, installed.AppliedGeneration));
+            Assert.False(await final.DeploymentExecutions.AnyAsync(item => item.Generation == acceptedLast.Commit.Generation));
+            await snapshot.RollbackAsync();
+            var retirementTarget = new GenerationRequest
+            {
+                DeploymentId = acceptedLast.Commit.DeploymentId, Generation = acceptedLast.Commit.Generation
+            };
+            var execution = await client.ExecuteGenerationAsync(retirementTarget);
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, execution.Status);
+            var repeatedExecution = await client.ExecuteGenerationAsync(retirementTarget);
+            Assert.Equal(GenerationExecutionStatus.AlreadyAdmitted, repeatedExecution.Status);
+            Assert.Equal(execution.ExecutionId, repeatedExecution.ExecutionId);
+            await using (var running = await factory.CreateDbContextAsync())
+            {
+                var active = await running.DeploymentExecutions.AsNoTracking().SingleAsync(item => item.Generation == retirementTarget.Generation);
+                Assert.Null(active.ReleasedAt);
+                Assert.Equal(execution.ExecutionId, active.Id.ToString());
+                Assert.Equal(owner.Id, active.DeploymentId);
+                Assert.Equal("ResourcesReady", (await running.GenerationStageCheckpoints.AsNoTracking()
+                    .SingleAsync(item => item.Generation == retirementTarget.Generation)).Stage);
+                await CheckResourceAsync(running);
+                Assert.Equal(counts, (await running.ActionIntents.CountAsync(), await running.DurableOperationAttempts.CountAsync(),
+                    create.Writes, identity.Writes, update.Writes));
+                await using var access = await running.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(running, binding.Id, permission.RevisionId, default));
+            }
+            kubernetes.AssertWithdrawal();
+            kubernetes.AcceptWithdrawal = true;
+            var submission = await client.SubmitGenerationAsync(retirementTarget);
+            Assert.True(submission.Outcome == "submitted", submission.Outcome + "/" + submission.Stage + "/" + submission.Reason);
+            Assert.Equal(1, submission.Progress.RemovedWorkloads);
+            Assert.Equal(0, submission.Progress.Total);
+            Assert.Empty(submission.Progress.Members);
+            Assert.True(submission.Progress.HasSubmittedId);
+            kubernetes.AssertWithdrawal(paths.Keys.ToArray());
+            await using (var submittedOnly = await factory.CreateDbContextAsync())
+            {
+                await using var savedState = await submittedOnly.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(submittedOnly, binding.Id, permission.RevisionId, default));
+                var stage = await submittedOnly.GenerationStageCheckpoints.AsNoTracking().SingleAsync(item =>
+                    item.Generation == retirementTarget.Generation && item.Stage == "WorkloadsSubmitted");
+                Assert.Equal(submission.Progress.SubmittedId, stage.Id.ToString());
+                Assert.NotNull((await submittedOnly.DeploymentExecutions.SingleAsync(item => item.Generation == retirementTarget.Generation)).ReleasedAt);
+                Assert.Equal(owner.AppliedGeneration, (await submittedOnly.ApplicationDeployments.SingleAsync()).AppliedGeneration);
+                Assert.Equal(member.Id, (await submittedOnly.ManagedWorkloads.SingleAsync()).Id);
+                Assert.Equal(binding.ConcurrencyToken, (await submittedOnly.RuntimeIdentityBindings.SingleAsync()).ConcurrencyToken);
+                Assert.Equal(permission.ConcurrencyToken, (await submittedOnly.RuntimeConfigurationPermissions.SingleAsync()).ConcurrencyToken);
+                Assert.Equal(2, await submittedOnly.ActionIntents.CountAsync(item => item.Generation == retirementTarget.Generation));
+                Assert.Equal(2, await submittedOnly.DurableOperationAttempts.CountAsync(item => item.Generation == retirementTarget.Generation));
+            }
+            var retirementWait = new GenerationWaitRequest
+            {
+                DeploymentId = retirementTarget.DeploymentId, Generation = retirementTarget.Generation, RequestId = "retire-last"
+            };
+            var outcome = await client.WaitGenerationAsync(retirementWait);
+            Assert.True(outcome.CurrentApplied && outcome.CurrentReady && outcome.RetirementCompleted,
+                outcome.Outcome + "/" + outcome.Stop + "/" + outcome.CompletionReason);
+            Assert.Equal(1, outcome.RemovedWorkloads);
+            Assert.Equal(submission.Progress.SubmittedId, outcome.SubmittedId);
+            await using (var retired = await factory.CreateDbContextAsync())
+            {
+                await using var completed = await retired.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                var published = await retired.ApplicationDeployments.AsNoTracking().SingleAsync();
+                Assert.Equal(retirementTarget.Generation, published.AppliedGeneration);
+                Assert.Equal(published.AppliedGeneration, published.DesiredGeneration);
+                Assert.False(await retired.ManagedWorkloads.AnyAsync());
+                Assert.False(await retired.OwnedObjects.AnyAsync());
+                Assert.False(await retired.RuntimeIdentityBindings.AnyAsync());
+                Assert.False(await retired.RuntimeConfigurationPermissions.AnyAsync());
+                Assert.Null(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(retired, binding.Id, permission.RevisionId, default));
+                Assert.True(await retired.AppliedMemberFacts.AnyAsync(item => item.ManagedWorkloadId == member.Id));
+                var receipts = await retired.RuntimePublicationReceipts.AsNoTracking().Where(item => item.BindingId == binding.Id).ToArrayAsync();
+                var operations = receipts.Select(item => InternalRuntimePublication.ReadReceipt(item).Request.Operation).ToArray();
+                Assert.Single(operations, op => op == RuntimePublicationOperation.RevokePermission);
+                Assert.Single(operations, op => op == RuntimePublicationOperation.RevokeBinding);
+                await CheckResourceAsync(retired);
+                var publishedState = Assert.IsType<AppliedResourceState>(await DirectResourceAdmission.ReadAppliedStateAsync(retired, published, default));
+                Assert.Empty(publishedState.Roster!.Managed);
+                Assert.Equal(outcome.RetirementId, publishedState.Completion!.Id.ToString());
+            }
+            var submittedReplay = await client.SubmitGenerationAsync(retirementTarget);
+            Assert.Equal("submitted", submittedReplay.Outcome);
+            Assert.Equal(submission.Progress.SubmittedId, submittedReplay.Progress.SubmittedId);
+            Assert.Equal(1, submittedReplay.Progress.RemovedWorkloads);
+            var retirementReplay = await client.WaitGenerationAsync(retirementWait);
+            Assert.True(retirementReplay.Replayed && retirementReplay.OriginalRequestApplied && retirementReplay.OriginalRequestReady);
+            Assert.Equal(1, retirementReplay.RemovedWorkloads);
+            Assert.Equal(outcome.RetirementId, retirementReplay.RetirementId);
+            kubernetes.AssertWithdrawal(paths.Keys.ToArray());
+            manifest!["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!["image"]!["reference"] = "registry.example/app:v2";
+            var restoredRevision = await ImportUpdate(importer, manifest, "first-after-last");
+            var returningPlan = await client.CreatePlanAsync(new()
+            {
+                EnvironmentId = environmentKey, Reference = Reference(restoredRevision),
+                Precondition = PlanningPrecondition.ExpectedGeneration, ExpectedGeneration = retirementTarget.Generation
+            });
+            Assert.Equal(PlanningStatus.Planned, returningPlan.Status);
+            if (omitDatabase)
+            {
+                Assert.True(Assert.Single(returningPlan.Plan.ReusedResources).Reintroduced);
+                Assert.Empty(returningPlan.Plan.Operations);
+                Assert.Empty(returningPlan.Plan.RetainedResources);
+            }
+            Assert.Equal(WorkloadReleaseAction.Create, Assert.Single(returningPlan.Plan.WorkloadDescription.Items).Release.Action);
+            var reintroduced = await client.CommitPlanAsync(new() { PlanId = returningPlan.Plan.PlanId });
+            Assert.Equal(CommitStatus.Committed, reintroduced.Status);
+            Assert.Equal(returningPlan.Plan.WorkloadDescription, reintroduced.DesiredGeneration.WorkloadDescription);
+            Assert.Equal(retirementTarget.Generation + 1, reintroduced.Commit.Generation);
+            var returningTarget = new GenerationRequest { DeploymentId = retirementTarget.DeploymentId, Generation = reintroduced.Commit.Generation };
+            Assert.Equal(GenerationExecutionStatus.ResourcesReady, (await client.ExecuteGenerationAsync(returningTarget)).Status);
+            var newSubmission = await client.SubmitGenerationAsync(returningTarget);
+            Assert.True(newSubmission.Outcome == "submitted", newSubmission.Outcome + "/" + newSubmission.Stage + "/" + newSubmission.Reason);
+            Assert.False(newSubmission.Progress.HasRemovedWorkloads);
+            var newWait = await client.WaitGenerationAsync(new()
+            {
+                DeploymentId = returningTarget.DeploymentId, Generation = returningTarget.Generation, RequestId = "return-after-last"
+            });
+            Assert.True(newWait.CurrentReady && newWait.CurrentApplied, newWait.Outcome + "/" + newWait.CompletionReason);
+            Assert.False(newWait.HasRemovedWorkloads);
+            Assert.Equal((2, 2, 0), (create.Writes, identity.Writes, update.Writes));
+            async Task<(Guid Managed, Guid Binding, Guid Grant, int Intents, int Attempts)> ReturningState()
+            {
+                await using var catalog = await factory.CreateDbContextAsync();
+                await using var access = await catalog.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                var latest = await catalog.ApplicationDeployments.AsNoTracking().SingleAsync();
+                Assert.Equal(returningTarget.Generation, latest.AppliedGeneration);
+                Assert.Equal(latest.AppliedGeneration, latest.DesiredGeneration);
+                var current = await catalog.ManagedWorkloads.AsNoTracking().SingleAsync();
+                Assert.Equal((member.Component, member.Workload), (current.Component, current.Workload));
+                Assert.NotEqual(member.Id, current.Id);
+                var objects = await catalog.OwnedObjects.AsNoTracking().ToArrayAsync();
+                Assert.Equal(2, objects.Length);
+                Assert.All(objects, obj => Assert.Equal(current.Id, obj.ManagedWorkloadId));
+                var returnedAccount = RuntimeIdentityCodec.Receipt(Assert.Single(objects, obj => obj.Role == RuntimeIdentityCodec.Role).Payload);
+                var returnedController = DeploymentIntents.DecodeReceipt(Assert.Single(objects, obj => obj.Role == "deployment").Payload);
+                Assert.Equal((account.Intent.Name, controller.Name), (returnedAccount.Intent.Name, returnedController.Name));
+                Assert.NotEqual(account.Uid, returnedAccount.Uid);
+                Assert.NotEqual(controller.Uid, returnedController.Uid);
+                var activeBinding = await catalog.RuntimeIdentityBindings.AsNoTracking().SingleAsync();
+                Assert.Equal(current.Id, activeBinding.ManagedWorkloadId);
+                Assert.NotEqual(binding.Id, activeBinding.Id);
+                var grant = await catalog.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync();
+                Assert.NotEqual(permission.Id, grant.Id);
+                Assert.Equal(activeBinding.Id, grant.BindingId);
+                Assert.Null(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(catalog, binding.Id, permission.RevisionId, default));
+                Assert.NotNull(await RuntimePublicationAuthorization.AuthorizeInSnapshotAsync(catalog, activeBinding.Id, grant.RevisionId, default));
+                await CheckResourceAsync(catalog);
+                return (current.Id, activeBinding.Id, grant.Id, await catalog.ActionIntents.CountAsync(), await catalog.DurableOperationAttempts.CountAsync());
+            }
+            var restored = await ReturningState();
+            await using (var historyRead = await factory.CreateDbContextAsync())
+            {
+                await using var savedState = await historyRead.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    InitialRetirementCompletion.RequireProofAsync(historyRead, previousState.Source, default));
+            }
+            var oldCreate = await client.SubmitGenerationAsync(new()
+            {
+                DeploymentId = returningTarget.DeploymentId, Generation = previousState.Source.Generation
+            });
+            Assert.Equal(("stopped", "execution-already-released"), (oldCreate.Outcome, oldCreate.Reason));
+            var oldSubmit = await client.SubmitGenerationAsync(retirementTarget);
+            Assert.Equal(("stopped", "execution-already-released"), (oldSubmit.Outcome, oldSubmit.Reason));
+            var oldWait = await client.WaitGenerationAsync(retirementWait);
+            Assert.Equal(("unknown", "prerequisite-incomplete"), (oldWait.Outcome, oldWait.CompletionReason));
+            Assert.False(oldWait.CurrentApplied || oldWait.CurrentReady);
+            Assert.Equal(restored, await ReturningState());
+            Assert.Equal((2, 2, 0), (create.Writes, identity.Writes, update.Writes));
+            kubernetes.AssertWithdrawal(paths.Keys.ToArray());
+            return;
+        }
         Guid initialPublication;
         string bootstrap;
         ResourceManagementRow? originalManagement = null;
@@ -528,6 +1152,7 @@ public sealed partial class DurableDeploymentPlanningTests
         Microsoft.AspNetCore.Builder.WebApplication StartHost(string connection) => OperatorHostApplication.Build([
             "--Haby:PostgreSql:ConnectionString=" + connection, "--Haby:Tls:Enabled=false", "--Haby:Port=0"], services =>
         {
+            if (releaseClock is not null) services.AddSingleton<TimeProvider>(releaseClock);
             services.Remove(Assert.Single(services, registration =>
                 registration.ServiceType == typeof(IProviderPreflightHandler) && registration.ImplementationType == typeof(KubernetesPreflightHandler)));
             services.AddInternalKubernetesFixturePreflight(provider => new InternalKubernetesFixturePreflight(
@@ -537,7 +1162,8 @@ public sealed partial class DurableDeploymentPlanningTests
                 provider.GetServices<IProviderConfigurationCodec>(), provider.GetServices<IExternalOperationOutputContract>(),
                 provider.GetRequiredService<DurableActionAdmission>(), provider.GetRequiredService<DurableOperationSerialization>(),
                 provider.GetRequiredService<TimeProvider>(), configurationPreparation: provider.GetRequiredService<InternalWorkloadConfiguration>(),
-                updateDiagnostic: history.ObserveCompletion, reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>()));
+                updateDiagnostic: history.ObserveCompletion, reuseVerifiers: provider.GetServices<IDurableResourceReuseVerifier>(),
+                deletionRegistrations: provider.GetServices<IInternalDeletionHandler>()));
             services.AddDbContextFactory<ManifestCatalogDbContext>(options => options.AddInterceptors(history));
         });
 

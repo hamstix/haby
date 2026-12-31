@@ -24,14 +24,21 @@ internal static class InitialRetirementCompletion
         return graph.Retirement is { } initial ? initial.Document.Targets : CompletionTargets(source.Inputs(), graph);
     }
 
+    internal static IEnumerable<(string Component, string Workload, string[] Documents)> CompletionMembers(WorkloadUpdateDocument update)
+    {
+        var members = update.Members.Where(x => !x.RetainsDeployment).Select(x => (x.Component, x.Workload, Documents: x.PrepareDocuments));
+        if (update.Release is { } release)
+            members = members.Concat(release.Added.Select(item => (item.Member.Component, item.Member.Workload, item.PrepareDocuments)));
+        if (update.SupersededIncomplete is { } pending)
+            members = members.Concat(pending.InitialMembers.Select(member => (member.Component, member.Workload, member.Documents)));
+        return members;
+    }
+
     internal static InitialRetirementTarget[] CompletionTargets(DurablePlanningInputs inputs, DurableOperationGraph graph)
     {
         if (graph.Retirement is { } initial) return initial.Document.Targets;
-        var members = graph.WorkloadUpdate?.Document.Members.Where(x => !x.RetainsDeployment).Select(x => (x.Component, x.Workload, Documents: x.PrepareDocuments)) ??
-            throw new InvalidDataException("Frozen completion inventory required.");
-        if (graph.IncompleteSupersession is { } pending)
-            members = members.Concat(pending.InitialMembers.Select(member => (member.Component, member.Workload, member.Documents)));
-        return members.Select(member =>
+        var update = graph.WorkloadUpdate?.Document ?? throw new InvalidDataException("Frozen completion inventory required.");
+        return CompletionMembers(update).Select(member =>
         {
             var subject = new ProviderInput.Workload(Haby.Domain.ManifestLocalId.Create(member.Component), Haby.Domain.ManifestLocalId.Create(member.Workload));
             var exact = inputs.Providers.Entries[subject];
@@ -44,15 +51,27 @@ internal static class InitialRetirementCompletion
     }
 
     internal const string Stage = "RetirementCompleted";
+
+    internal static async Task<(GenerationStageCheckpointRow Row, bool ExtraMembers)> ReadAnchorAsync(
+        ManifestCatalogDbContext db, DeploymentGenerationRow source, CancellationToken token)
+    {
+        var count = source.Inputs().Providers.Entries.Keys.OfType<ProviderInput.Workload>().Count();
+        var result = await db.GenerationStageCheckpoints.AsNoTracking().Where(row => row.DeploymentId == source.DeploymentId &&
+            row.Generation == source.Generation && row.Stage == Stage).Select(row => new
+            {
+                Row = row,
+                ExtraMembers = db.ManagedWorkloads.Count(member => member.DeploymentId == row.DeploymentId) > count
+            }).SingleOrDefaultAsync(token) ?? throw new InvalidDataException("Completion proof unavailable.");
+        return (result.Row, result.ExtraMembers);
+    }
+
     internal static async Task<InitialCompletionProof> RequireProofAsync(ManifestCatalogDbContext db,
         DeploymentGenerationRow source, CancellationToken token)
     {
         if (DurableOperationGraphCodec.Decode(source.GraphJson) is { } graph && (graph.WorkloadUpdate is not null))
             return await UpdateRetirementCompletion.RequireProofAsync(db, source, token);
         await InitialRetirementAuthority.ValidateAsync(db, source, token);
-        var row = await db.GenerationStageCheckpoints.AsNoTracking().SingleOrDefaultAsync(x =>
-            x.DeploymentId == source.DeploymentId && x.Generation == source.Generation && x.Stage == Stage, token)
-            ?? throw new InvalidDataException("Completion proof unavailable.");
+        var (row, extraMembers) = await ReadAnchorAsync(db, source, token);
         if (row.FormatVersion != 2 || row.InputFingerprint != source.Fingerprint || Encoding.UTF8.GetByteCount(row.EvidenceJson) > 2097152 ||
             row.EvidenceFingerprint != ResourcesReadyCheckpointCodec.Hash(row.EvidenceJson)) throw new InvalidDataException("Completion proof corrupt.");
         var proof = JsonSerializer.Deserialize(row.EvidenceJson, InitialCompletionMetadata.Default.InitialCompletionProof)
@@ -66,7 +85,7 @@ internal static class InitialRetirementCompletion
         await RequireCheckpointsAsync(db, source, proof, token);
         var samples = await RequireFreshSamplesAsync(db, source, proof.FreshReady, proof.Request, token);
         if (SamplesHash(samples) != proof.FreshSamplesHash) throw new InvalidDataException("Completion readiness evidence changed.");
-        if (await CatalogHashAsync(db, source, proof.Publications, token) != proof.CatalogHash)
+        if (await CatalogHashAsync(db, source, proof.Publications, token, extraMembers) != proof.CatalogHash)
             throw new InvalidDataException("Completion prerequisite evidence mismatch.");
         var request = await db.ObservationRecords.AsNoTracking().SingleOrDefaultAsync(x => x.DeploymentId == source.DeploymentId &&
             x.Generation == source.Generation && x.Request == proof.Request && x.Kind == "Request", token);
@@ -183,14 +202,23 @@ internal static class InitialRetirementCompletion
     }
 
     internal static async Task<string> CatalogHashAsync(ManifestCatalogDbContext db, DeploymentGenerationRow source,
-        CompletionPublication[] publications, CancellationToken token)
+        CompletionPublication[] publications, CancellationToken token, bool extraMembers = false)
     {
+        // A completed generation predates materialized successor additions. Exclude only the
+        // exact verified pending IDs. Fresh completion writers always census every active row.
+        var members = db.ManagedWorkloads.AsNoTracking();
+        if (extraMembers)
+        {
+            var pending = (await AppliedMemberFacts.ReadRosterAsync(db, source, token)).PendingIds;
+            if (pending.Length == 0) throw new InvalidDataException("Unexplained extra managed Workload.");
+            members = members.Where(row => !pending.Contains(row.Id));
+        }
         var deployment = source.DeploymentId;
         var generation = source.Generation;
         var characters = await db.ActionIntents.Where(x => x.DeploymentId == deployment && x.Generation == generation).Select(x => (long)x.Payload.Length)
             .Concat(db.OwnedObjects.Where(x => x.DeploymentId == deployment && x.Generation <= generation).Select(x => (long)x.Payload.Length))
             .Concat(db.OperationOutputs.Where(x => x.DeploymentId == deployment && x.Generation == generation).Select(x => (long)x.Payload.Length))
-            .Concat(db.ManagedWorkloads.Where(x => x.DeploymentId == deployment).Select(x => (long)x.TargetPayload.Length))
+            .Concat(members.Where(x => x.DeploymentId == deployment).Select(x => (long)x.TargetPayload.Length))
             .Concat(from b in db.RuntimeIdentityBindings
                     join w in db.ManagedWorkloads on b.ManagedWorkloadId equals w.Id
                     join o in db.OwnedObjects on new { b.ManagedWorkloadId, b.Role } equals new { o.ManagedWorkloadId, o.Role }
@@ -209,7 +237,7 @@ internal static class InitialRetirementCompletion
         var actions = keys.Select(key => selected[key]).ToArray();
         if (actions.Any(action => action.Intent.InputFingerprint != source.Fingerprint || action.Intent.Payload.Length > 1048576 ||
             action.Output.Payload.Length > 1048576)) throw new InvalidDataException("Unexpected action inventory.");
-        var managed = await db.ManagedWorkloads.AsNoTracking().Where(x => x.EnvironmentId == source.EnvironmentRecordId && x.ApplicationId == source.ApplicationRecordId)
+        var managed = await members.Where(x => x.EnvironmentId == source.EnvironmentRecordId && x.ApplicationId == source.ApplicationRecordId)
             .OrderBy(x => x.Id).Take(513).ToArrayAsync(token);
         if (managed.Length > 512 || managed.Any(x => x.DeploymentId != deployment)) throw new InvalidDataException("Managed inventory bound/scope mismatch.");
         var owned = await db.OwnedObjects.AsNoTracking().Where(x => x.DeploymentId == deployment && x.Generation <= generation).OrderBy(x => x.ManagedWorkloadId).ThenBy(x => x.Role).Take(1025).ToArrayAsync(token);
@@ -236,7 +264,9 @@ internal static class InitialRetirementCompletion
             throw new InvalidDataException("Completion publication coverage mismatch.");
         foreach (var publication in publications)
         {
-            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking().SingleAsync(x => x.Id == publication.Permission, token);
+            var permission = await db.RuntimeConfigurationPermissions.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == publication.Permission, token)
+                ?? throw new InvalidDataException("Completion permission no longer installed.");
             var row = await db.RuntimePublicationReceipts.AsNoTracking().SingleAsync(x => x.RequestKey == publication.Request, token);
             var receipt = InternalRuntimePublication.ReadReceipt(row);
             var origin = receipt.Request.Origin ?? throw new InvalidDataException("Publication origin required.");

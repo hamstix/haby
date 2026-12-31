@@ -133,8 +133,45 @@ internal static class KubernetesAdoptionObjects
         { }
     }
 
+    private static void RequireRemovable(V1ObjectMeta? metadata, bool expectedKind)
+    {
+        if (!expectedKind || metadata is null || string.IsNullOrWhiteSpace(metadata.ResourceVersion) ||
+            metadata.DeletionTimestamp is not null || metadata.OwnerReferences is { Count: > 0 } ||
+            metadata.Finalizers is { Count: > 0 })
+            throw new InvalidDataException("Retirement dependency is not independently removable.");
+    }
+
+    internal static async Task ConfirmRemovalDependenciesAsync(k8s.Kubernetes client, InternalActionContext context,
+        DeploymentReceipt deployment, WorkloadUpdateObject[] active, CancellationToken token, RemovalDependencies? progress = null)
+    {
+        if (context.ConfirmedFact is not { } fact || context.Runtime is not null || context.Update is not null ||
+            active.Any(item => item.ManagedIdentity != context.ManagedIdentity || item.Retired))
+            throw new InvalidDataException("Retirement dependency authority differs.");
+        var identity = active.SingleOrDefault(item => item.Role == RuntimeIdentityCodec.Role);
+        var companions = active.Where(item => item.Role.StartsWith("adopted-", StringComparison.Ordinal)).ToArray();
+        if ((deployment.Projection.Runtime is null) != (identity is null) ||
+            active.Length != companions.Length + (identity is null ? 0 : 1))
+            throw new InvalidDataException("Retirement dependency roster differs.");
+        progress?.RequireSubset(client, companions.Select(item => item.Role[8..]));
+        if (ResolveLegacy())
+        {
+            var receipts = companions.ToDictionary(item => item.Role[8..], item => item.Payload, StringComparer.Ordinal);
+            await ConfirmLegacyDependenciesAsync(client, context with { AdoptionReceipts = receipts }, token, null, active, progress);
+        }
+        else
+        {
+            var current = context with { ConfirmedFact = fact with { CurrentCompanions = companions } };
+            await ConfirmCurrentDependenciesAsync(client, current, current, token, null, active, progress);
+        }
+        progress?.Complete();
+
+        bool ResolveLegacy() => context.RetainedAdoption is not null &&
+            InternalDeploymentAction.Resolve(context).Declaration.Services is null;
+    }
+
     internal static async Task ConfirmCurrentDependenciesAsync(k8s.Kubernetes client, InternalActionContext context, InternalActionContext original,
-        CancellationToken token, IReadinessReadAdmission? admission)
+        CancellationToken token, IReadinessReadAdmission? admission, WorkloadUpdateObject[]? removing = null,
+        RemovalDependencies? progress = null)
     {
         var update = context.Update;
         var confirmed = context.ConfirmedFact;
@@ -164,25 +201,39 @@ internal static class KubernetesAdoptionObjects
         foreach (var receipt in receipts)
         {
             var target = receipt.Intent.Baseline.Objects.Single(item => item.Role == receipt.Intent.Role);
+            if (progress is not null && await progress.IsAbsentAsync(client, target.Role,
+                new(scope, target.Kind, target.Name, receipt.Uid), token)) continue;
             if (target.Kind == "Service")
             {
                 var declaration = workload.Services.Single(item => "service:" + item.Key == target.Role);
                 var saved = services.Single(item => item.Role == target.Role);
                 var actual = await ReadDependencyAsync(ct => client.CoreV1.ReadNamespacedServiceAsync(target.Name, scope, cancellationToken: ct), admission, token);
+                if (removing is not null)
+                {
+                    if (actual is null) throw new InvalidDataException("Retirement dependency unavailable.");
+                    RequireRemovable(actual.Metadata, actual is { ApiVersion: "v1", Kind: "Service" });
+                }
                 var selector = saved.ExclusiveSelector ?? (IReadOnlyDictionary<string, string>)InternalAdoptionTakeoverAction.Selector(receipt.Intent.Baseline, receipt.Intent.Ownership);
                 if (!KubernetesAdoptionOwnership.Confirmed(actual.Metadata, scope, target.Name, receipt.Uid, receipt.Intent.Ownership) ||
                     !SameNetwork(saved.Service, KubernetesAdoptionPlanning.ReadService(actual, workload, declaration.Headless, declaration)) ||
                     actual.Spec.Selector is not { } labels || labels.Count != selector.Count || selector.Any(pair => !labels.TryGetValue(pair.Key, out var value) || value != pair.Value))
                     throw new InvalidDataException("Current Service state changed.");
+                progress?.Present(target.Role, target.Kind, actual.Metadata);
                 known.Add(new(target.Name, receipt.Uid, actual.Metadata.ResourceVersion, selector, receipt.Intent.Ownership));
             }
             else if (target.Kind == "Ingress")
             {
                 var declaration = workload.Ingresses.Single(item => "ingress:" + item.Key == target.Role);
                 var actual = await ReadDependencyAsync(ct => client.NetworkingV1.ReadNamespacedIngressAsync(target.Name, scope, cancellationToken: ct), admission, token);
+                if (removing is not null)
+                {
+                    if (actual is null) throw new InvalidDataException("Retirement dependency unavailable.");
+                    RequireRemovable(actual.Metadata, actual is { ApiVersion: "networking.k8s.io/v1", Kind: "Ingress" });
+                }
                 if (!KubernetesAdoptionOwnership.Confirmed(actual.Metadata, scope, target.Name, receipt.Uid, receipt.Intent.Ownership) ||
                     !KubernetesAdoptionPlanning.ReadNamedIngress(actual, workload, declaration, services).SequenceEqual(receipt.Intent.Baseline.NamedIngresses!.Single(item => item.Role == target.Role).Routes))
                     throw new InvalidDataException("Current Ingress state changed.");
+                progress?.Present(target.Role, target.Kind, actual.Metadata);
             }
             else throw new InvalidDataException("Unknown current named companion.");
         }
@@ -192,11 +243,12 @@ internal static class KubernetesAdoptionObjects
             await ConfirmDependenciesAsync(client, original, token, admission, runtimeAccountOnly: true);
             return;
         }
-        await ConfirmCurrentRuntimeAccountAsync(client, context, workload, deploymentReceipt, token, admission);
+        await ConfirmCurrentRuntimeAccountAsync(client, context, workload, deploymentReceipt, token, admission, removing);
     }
 
     internal static async Task ConfirmLegacyDependenciesAsync(k8s.Kubernetes client, InternalActionContext context,
-        CancellationToken token, IReadinessReadAdmission? admission)
+        CancellationToken token, IReadinessReadAdmission? admission, WorkloadUpdateObject[]? removing = null,
+        RemovalDependencies? progress = null)
     {
         var originalReceipt = context.Update is { } update ? update.Receipt :
             context.ConfirmedFact is { } confirmed && confirmed.Operation == context.Key && confirmed.ManagedIdentity == context.ManagedIdentity &&
@@ -228,13 +280,21 @@ internal static class KubernetesAdoptionObjects
             var target = saved.Intent.Baseline.Objects.Single(item => item.Role == role);
             if (target.Name != targets[role].Name || target.Kind != targets[role].Kind || target.Group != targets[role].Group || target.Action != selected[role].Action)
                 throw new InvalidDataException("Current legacy dependency target differs.");
+            if (progress is not null && await progress.IsAbsentAsync(client, role,
+                new(scope, target.Kind, target.Name, saved.Uid), token)) continue;
             if (target.Kind == "Service")
             {
                 var actual = await ReadDependencyAsync(ct => client.CoreV1.ReadNamespacedServiceAsync(target.Name, scope, cancellationToken: ct), admission, token);
+                if (removing is not null)
+                {
+                    if (actual is null) throw new InvalidDataException("Retirement dependency unavailable.");
+                    RequireRemovable(actual.Metadata, actual is { ApiVersion: "v1", Kind: "Service" });
+                }
                 _ = RequireTakeover(actual.Metadata, target, scope, payload);
                 var network = ServiceBaseline(actual, workload, saved.Intent.Baseline, target, saved.Intent.Ownership);
                 if (saved.Network is null || !SameNetwork(saved.Network, network))
                     throw new InvalidDataException("Current legacy Service network changed.");
+                progress?.Present(target.Role, target.Kind, actual.Metadata);
                 known.Add(new(target.Name, saved.Uid, actual.Metadata.ResourceVersion,
                     (IReadOnlyDictionary<string, string>?)network.ReplacementSelector ??
                         InternalAdoptionTakeoverAction.Selector(saved.Intent.Baseline, saved.Intent.Ownership), saved.Intent.Ownership));
@@ -242,12 +302,18 @@ internal static class KubernetesAdoptionObjects
             else
             {
                 var actual = await ReadDependencyAsync(ct => client.NetworkingV1.ReadNamespacedIngressAsync(target.Name, scope, cancellationToken: ct), admission, token);
+                if (removing is not null)
+                {
+                    if (actual is null) throw new InvalidDataException("Retirement dependency unavailable.");
+                    RequireRemovable(actual.Metadata, actual is { ApiVersion: "networking.k8s.io/v1", Kind: "Ingress" });
+                }
                 _ = RequireTakeover(actual.Metadata, target, scope, payload);
                 IngressBaseline(actual, workload, saved.Intent.Baseline, target);
+                progress?.Present(target.Role, target.Kind, actual.Metadata);
             }
         }
         await ConfirmSelectionAsync(client, context, deploymentReceipt, known, token, admission);
-        await ConfirmCurrentRuntimeAccountAsync(client, context, workload, deploymentReceipt, token, admission);
+        await ConfirmCurrentRuntimeAccountAsync(client, context, workload, deploymentReceipt, token, admission, removing);
     }
 
     private static async Task ConfirmSelectionAsync(k8s.Kubernetes client, InternalActionContext context, DeploymentReceipt receipt,
@@ -267,20 +333,36 @@ internal static class KubernetesAdoptionObjects
     }
 
     private static async Task ConfirmCurrentRuntimeAccountAsync(k8s.Kubernetes client, InternalActionContext context,
-        EffectiveWorkload workload, DeploymentReceipt deploymentReceipt, CancellationToken token, IReadinessReadAdmission? admission)
+        EffectiveWorkload workload, DeploymentReceipt deploymentReceipt, CancellationToken token, IReadinessReadAdmission? admission,
+        WorkloadUpdateObject[]? removing)
     {
         var scope = workload.Placement.Declaration.Namespace;
+        if (removing is not null && deploymentReceipt.Projection.Runtime is null &&
+            context.RetainedAdoption?.Objects.Any(item => item.Role == "service-account") != true) return;
         if (deploymentReceipt.Projection.Runtime is null && context.Runtime is null &&
             context.RetainedAdoption?.Objects.All(item => item.Role != "service-account") == true) return;
-        var runtime = context.Runtime ?? throw new InvalidDataException("Current runtime account proof unavailable.");
-        var savedAccount = RuntimeIdentityCodec.Receipt(runtime.IdentityReceipt);
+        var identity = removing is null ? context.Runtime?.IdentityReceipt :
+            removing.SingleOrDefault(item => item.Role == RuntimeIdentityCodec.Role)?.Payload;
+        var savedAccount = RuntimeIdentityCodec.Receipt(identity ?? throw new InvalidDataException("Current runtime account proof unavailable."));
         if (deploymentReceipt.Projection.Runtime is not { } previousRuntime || savedAccount.Uid != previousRuntime.ServiceAccountUid ||
             savedAccount.Intent.Name != previousRuntime.ServiceAccount || savedAccount.Intent.Owner != deploymentReceipt.Owner ||
             savedAccount.Intent.ManagedWorkload != context.ManagedIdentity || savedAccount.Intent.Namespace != scope ||
             savedAccount.Intent.Binding != deploymentReceipt.Binding || savedAccount.Intent.Name != workload.Objects.Single(item => item.Kind == "ServiceAccount").Name)
             throw new InvalidDataException("Current runtime account proof differs.");
         var account = await ReadDependencyAsync(ct => client.CoreV1.ReadNamespacedServiceAccountAsync(savedAccount.Intent.Name, scope, cancellationToken: ct), admission, token);
-        if (account.AutomountServiceAccountToken != false || !KubernetesAdoptionOwnership.Confirmed(account.Metadata, scope, savedAccount.Intent.Name, savedAccount.Uid,
+        VerifyRuntimeAccount(account, savedAccount, removing is not null);
+    }
+
+    internal static void VerifyRuntimeAccount(V1ServiceAccount account, RuntimeAccountReceipt savedAccount, bool retiring)
+    {
+        if (retiring)
+        {
+            if (account is null) throw new InvalidDataException("Retiring account unavailable.");
+            RequireRemovable(account.Metadata, account is { ApiVersion: "v1", Kind: "ServiceAccount" });
+            if (account.Secrets is { Count: > 0 } || account.ImagePullSecrets is { Count: > 0 })
+                throw new InvalidDataException("Runtime account retirement blocked.");
+        }
+        if (account.AutomountServiceAccountToken != false || !KubernetesAdoptionOwnership.Confirmed(account.Metadata, savedAccount.Intent.Namespace, savedAccount.Intent.Name, savedAccount.Uid,
             new(savedAccount.Intent.Owner, savedAccount.Intent.ManagedWorkload, savedAccount.Intent.Generation, savedAccount.Intent.Operation)))
             throw new InvalidDataException("Current runtime account drift.");
     }

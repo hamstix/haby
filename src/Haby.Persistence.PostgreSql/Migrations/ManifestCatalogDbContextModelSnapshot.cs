@@ -17,7 +17,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.13")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -1451,7 +1451,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("generation_stage_checkpoints", null, t =>
                         {
-                            t.HasCheckConstraint("CK_generation_stage_applied_count", "(stage = 'RetirementCompleted' AND applied_member_count IS NOT NULL AND applied_member_count BETWEEN 1 AND 1536) OR (stage <> 'RetirementCompleted' AND applied_member_count IS NULL)");
+                            t.HasCheckConstraint("CK_generation_stage_applied_count", "(stage = 'RetirementCompleted' AND applied_member_count IS NOT NULL AND applied_member_count BETWEEN 0 AND 1536) OR (stage <> 'RetirementCompleted' AND applied_member_count IS NULL)");
 
                             t.HasCheckConstraint("CK_generation_stage_checkpoints_bounds", "length(input_fingerprint) = 67 AND octet_length(evidence_json) <= 2097152");
 
@@ -1630,6 +1630,8 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnName("workload");
 
                     b.HasKey("Id");
+
+                    b.HasAlternateKey("DeploymentId", "Id");
 
                     b.HasIndex("ApplicationId");
 
@@ -3661,6 +3663,12 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .HasColumnType("character varying(16)")
                         .HasColumnName("kind");
 
+                    b.Property<string>("MemberFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("member_fingerprint");
+
                     b.Property<int?>("TargetReplicas")
                         .HasColumnType("integer")
                         .HasColumnName("target_replicas");
@@ -3676,7 +3684,7 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
                     b.ToTable("workload_maintenance_requests", null, t =>
                         {
-                            t.HasCheckConstraint("CK_maintenance_request", "kind IN ('Stop', 'Start', 'Restart', 'Scale') AND ((kind = 'Scale' AND target_replicas IS NOT NULL AND target_replicas BETWEEN 0 AND 10000) OR (kind <> 'Scale' AND target_replicas IS NULL)) AND generation > 0 AND (expected_generation IS NULL OR expected_generation > 0) AND (expected_stop_reference IS NULL OR kind = 'Start')");
+                            t.HasCheckConstraint("CK_maintenance_request", "member_fingerprint ~ '^[A-F0-9]{64}$' AND kind IN ('Stop', 'Start', 'Restart', 'Scale') AND ((kind = 'Scale' AND target_replicas IS NOT NULL AND target_replicas BETWEEN 0 AND 10000) OR (kind <> 'Scale' AND target_replicas IS NULL)) AND generation > 0 AND (expected_generation IS NULL OR expected_generation > 0) AND (expected_stop_reference IS NULL OR kind = 'Start')");
                         });
                 });
 
@@ -3716,13 +3724,6 @@ namespace Haby.Persistence.PostgreSql.Migrations
                         .WithMany()
                         .HasForeignKey("ConfirmationId")
                         .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("Haby.Persistence.PostgreSql.ManagedWorkloadRow", null)
-                        .WithMany()
-                        .HasForeignKey("DeploymentId", "ManagedWorkloadId")
-                        .HasPrincipalKey("DeploymentId", "Id")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
 
                     b.HasOne("Haby.Persistence.PostgreSql.GenerationStageCheckpointRow", null)
                         .WithMany()
@@ -4398,12 +4399,6 @@ namespace Haby.Persistence.PostgreSql.Migrations
 
             modelBuilder.Entity("Haby.Persistence.PostgreSql.RuntimePublicationReceiptRow", b =>
                 {
-                    b.HasOne("Haby.Persistence.PostgreSql.RuntimeIdentityBindingRow", null)
-                        .WithMany()
-                        .HasForeignKey("BindingId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
                     b.HasOne("Haby.Persistence.PostgreSql.ConfigurationDocumentRow", null)
                         .WithMany()
                         .HasForeignKey("RevisionId")

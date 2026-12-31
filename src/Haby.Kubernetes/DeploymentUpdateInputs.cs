@@ -24,6 +24,86 @@ internal static partial class WorkloadUpdateInputs
         SameProviders(previous, target) && previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources) &&
         Semantic(Snapshot(previous), false, ordinarySettings: true) == Semantic(Snapshot(target), false, ordinarySettings: true);
 
+    internal static bool SameReleaseSettings(InternalActionContext previous, DurablePlanningInputs target)
+    {
+        if (previous.ReleaseComposition is not { } release || previous.Subject is not ProviderInput.Workload subject ||
+            !release.Shared.Contains(subject) || release.Added.IsEmpty && release.Removed.IsEmpty) return false;
+        return SameReleaseSettings(previous.Inputs, target, release, previous.ReferenceRemovals, previous.ReferenceReintroductions);
+    }
+
+    internal static bool SameReleaseSettings(DurablePlanningInputs source, DurablePlanningInputs target,
+        WorkloadComposition release, IReadOnlyList<string>? removed, IReadOnlyList<string>? restored)
+    {
+        if (release.Added.IsEmpty && release.Removed.IsEmpty) return false;
+        source.Validate(); target.Validate();
+        if (source.Environment != target.Environment || source.EnvironmentKey != target.EnvironmentKey ||
+            source.Revision.ApplicationRecordId != target.Revision.ApplicationRecordId) return false;
+        var applied = source.Providers.Entries;
+        var proposed = target.Providers.Entries;
+        var actual = WorkloadComposition.Compare(applied.Keys.OfType<ProviderInput.Workload>(), release.Shared.Concat(release.Removed),
+            proposed.Keys.OfType<ProviderInput.Workload>(), release.Shared.Concat(release.Added));
+        if (!release.Shared.SequenceEqual(actual.Shared) || !release.Added.SequenceEqual(actual.Added) ||
+            !release.Removed.SequenceEqual(actual.Removed)) return false;
+        if (removed is { Count: > 0 } removals)
+            return restored is not { Count: > 0 } &&
+                SameAfterReferenceRemoval(source, target, removals, release.Removed, release.Added);
+        if (restored is { Count: > 0 } reintroductions)
+            return SameAfterReferenceRemoval(target, source, reintroductions, release.Added, release.Removed);
+        var oldResources = source.Providers.Declaration.Spec.Resources;
+        var newResources = target.Providers.Declaration.Spec.Resources;
+        var omitted = oldResources.Keys.Except(newResources.Keys).ToHashSet();
+        var introduced = newResources.Keys.Except(oldResources.Keys).ToHashSet();
+        if (!release.ProvisionedTransition && omitted.Count + introduced.Count != 0 ||
+            omitted.Any(id => source.Acquisitions.Resource(id) is not ({ Mode: ResourceAcquisitionMode.Provision } or
+            { Mode: ResourceAcquisitionMode.Adopt, GroupId: not null }) ||
+                oldResources[id].DeletionPolicy != ResourceDeletionPolicy.Retain) ||
+            introduced.Any(id => target.Acquisitions.Resource(id) is not ({ Mode: ResourceAcquisitionMode.Provision } or
+            { Mode: ResourceAcquisitionMode.Adopt, GroupId: not null })) ||
+            !source.Acquisitions.Resources.Where(item => !omitted.Contains(item.Resource)).SequenceEqual(
+                target.Acquisitions.Resources.Where(item => !introduced.Contains(item.Resource)))) return false;
+        foreach (var (key, value) in applied)
+        {
+            if (key is ProviderInput.Workload workload && release.Removed.Contains(workload) ||
+                key is ProviderInput.Resource resource && omitted.Contains(resource.Id)) continue;
+            if (!proposed.TryGetValue(key, out var selected) || selected != value) return false;
+        }
+        if (proposed.Count - release.Added.Length - introduced.Count != applied.Count - release.Removed.Length - omitted.Count) return false;
+
+        // Only a whole, one-sided Component loses its own layout and selection.
+        // Removing a child never removes the shared Component's document or binding checks.
+        var before = Snapshot(source);
+        var after = Snapshot(target);
+        foreach (var id in omitted)
+            if (!before["manifest"]!["spec"]!["resources"]!.AsObject().Remove(id.Value)) return false;
+        foreach (var id in introduced)
+            if (!after["manifest"]!["spec"]!["resources"]!.AsObject().Remove(id.Value)) return false;
+        return Project(before, target, release.Removed) && Project(after, source, release.Added) &&
+            Semantic(before, false, ordinarySettings: true) == Semantic(after, false, ordinarySettings: true);
+    }
+
+    private static bool Project(JsonObject root, DurablePlanningInputs other, IEnumerable<ProviderInput.Workload> changed)
+    {
+        var components = root["manifest"]!["spec"]!["components"]!.AsObject();
+        var excluded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var group in changed.GroupBy(item => item.Component))
+        {
+            var workloads = components[group.Key.Value]!["workloads"]!.AsObject();
+            foreach (var item in group)
+                if (!workloads.Remove(item.Id.Value)) return false;
+            if (other.Providers.Declaration.Spec.Components.ContainsKey(group.Key)) continue;
+            if (workloads.Count != 0 || !components.Remove(group.Key.Value)) return false;
+            excluded.Add(group.Key.Value);
+        }
+        foreach (var section in new[] { "scopes", "layouts", "renderPins" })
+        {
+            var entries = root[section]!.AsArray();
+            for (var index = entries.Count - 1; index >= 0; index--)
+                if (entries[index]!["component"]?.GetValue<string>() is { } component && excluded.Contains(component))
+                    entries.RemoveAt(index);
+        }
+        return true;
+    }
+
     internal static bool SameApartFromNamedNetwork(DurablePlanningInputs previous, DurablePlanningInputs target)
     {
         if (!SameProviders(previous, target) || !previous.Acquisitions.Resources.SequenceEqual(target.Acquisitions.Resources)) return false;
@@ -45,15 +125,22 @@ internal static partial class WorkloadUpdateInputs
     }
 
     internal static bool SameAfterReferenceRemoval(DurablePlanningInputs previous, DurablePlanningInputs target,
-        IReadOnlyList<string> removed)
+        IReadOnlyList<string> removed) => SameAfterReferenceRemoval(previous, target, removed, null, null);
+
+    private static bool SameAfterReferenceRemoval(DurablePlanningInputs previous, DurablePlanningInputs target,
+        IReadOnlyList<string> removed, IReadOnlyList<ProviderInput.Workload>? excluded,
+        IReadOnlyList<ProviderInput.Workload>? introduced)
     {
         previous.Validate();
         target.Validate();
         var ids = removed.Select(ManifestLocalId.Create).ToHashSet();
-        var providerEntries = previous.Providers.Entries.Where(x => x.Key is not ProviderInput.Resource resource || !ids.Contains(resource.Id)).ToArray();
+        if (ids.Count == 0 || ids.Count != removed.Count) return false;
+        var providerEntries = previous.Providers.Entries.Where(x =>
+            (x.Key is not ProviderInput.Resource resource || !ids.Contains(resource.Id)) &&
+            (x.Key is not ProviderInput.Workload workload || excluded?.Contains(workload) != true)).ToArray();
         if (previous.Environment != target.Environment || previous.EnvironmentKey != target.EnvironmentKey ||
             previous.Revision.ApplicationRecordId != target.Revision.ApplicationRecordId ||
-            providerEntries.Length != target.Providers.Entries.Count ||
+            providerEntries.Length != target.Providers.Entries.Count - (introduced?.Count ?? 0) ||
             providerEntries.Any(x => !target.Providers.Entries.TryGetValue(x.Key, out var actual) || actual != x.Value) ||
             !previous.Acquisitions.Resources.Where(x => !ids.Contains(x.Resource)).SequenceEqual(target.Acquisitions.Resources) ||
             ids.Any(x => previous.Acquisitions.Resource(x).Mode != ResourceAcquisitionMode.Reference ||
@@ -62,6 +149,8 @@ internal static partial class WorkloadUpdateInputs
 
         var before = Snapshot(previous);
         var after = Snapshot(target);
+        if (excluded is not null && !Project(before, target, excluded) ||
+            introduced is not null && !Project(after, previous, introduced)) return false;
         var previousSpec = previous.Providers.Declaration.Spec;
         var targetSpec = target.Providers.Declaration.Spec;
         var deletedBindings = new HashSet<(string Component, string Binding)>();
@@ -69,7 +158,11 @@ internal static partial class WorkloadUpdateInputs
         foreach (var id in ids) before["manifest"]!["spec"]!["resources"]!.AsObject().Remove(id.Value);
         foreach (var (componentId, component) in previousSpec.Components)
         {
-            if (!targetSpec.Components.TryGetValue(componentId, out var next)) return false;
+            if (!targetSpec.Components.TryGetValue(componentId, out var next))
+            {
+                if (excluded?.Any(item => item.Component == componentId) == true) continue;
+                return false;
+            }
             foreach (var (bindingId, binding) in component.Bindings)
             {
                 if (binding.Target is not NormalizedLocalResourceTarget local || !ids.Contains(local.ResourceRef)) continue;

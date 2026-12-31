@@ -58,9 +58,15 @@ public sealed class InternalDeploymentPlacementTests
     }
 
     internal static InternalActionContext[] Contexts(bool distinct, bool collision = false, bool configured = false,
-        bool? selectorOnWorker = null, string peerLabel = "orders")
+        bool? selectorOnWorker = null, string peerLabel = "orders", bool serviceOnApi = false)
     {
         var envelope = JsonNode.Parse("""{"applicationVersion":"v1","manifest":{"apiVersion":"haby.dev/v1alpha1","kind":"Application","metadata":{"id":"orders"},"spec":{"components":{"api":{"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/app:v1"}}}}},"worker":{"workloads":{"main":{"type":"kubernetes.workload/v1alpha1","providerRef":"kubernetes.primary","properties":{"image":{"reference":"registry.example/worker:v1"}}}}}}}}}"""u8)!;
+        if (serviceOnApi)
+        {
+            var api = envelope["manifest"]!["spec"]!["components"]!["api"]!["workloads"]!["main"]!["properties"]!;
+            api["ports"] = JsonNode.Parse("""{"http":{"containerPort":5005}}"""u8);
+            api["services"] = JsonNode.Parse("""{"primary":{"type":"ClusterIP","ports":{"http":{"port":80}}}}"""u8);
+        }
         if (selectorOnWorker is { } reverse)
         {
             var components = envelope["manifest"]!["spec"]!["components"]!;

@@ -144,6 +144,7 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
         await using var transaction = await context.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
         try
         {
+            var requested = producer;
             var resolved = await ResourceContinuity.ResolveAsync(context, producer, owner.ResourceLocalId, cancellationToken);
             if (resolved is null) return null;
             producer = resolved;
@@ -159,12 +160,35 @@ public sealed partial class PostgreSqlExternalOperationOutputs(IDbContextFactory
                     row.Environment == current.EnvironmentRecordId && row.Application == current.ApplicationRecordId && row.Resource == owner.ResourceLocalId.Value &&
                     row.SourceGeneration == producer.Generation.Value, cancellationToken);
                 if (managed is null) return null;
-                var expected = state.Proof.Resources.SingleOrDefault(item => item.ManagementId == managed.Id && item.Resource == managed.Resource && !item.Retained);
+                var expected = state.Proof.Resources.SingleOrDefault(item => item.ManagementId == managed.Id && item.Resource == managed.Resource);
                 if (expected is null) return null;
+                ResourceReuse? returning = null;
+                if (expected.Retained)
+                {
+                    // Only the exact admitted current release can render from a reservation.
+                    // A replay of the original producer or a superseded request cannot do so.
+                    if (current.DesiredGeneration != requested.Generation.Value ||
+                        current.AppliedGeneration != requested.Generation.Value - 1 ||
+                        DeploymentExecutionScope.Current is not { } scope || scope.DeploymentId != deployment ||
+                        scope.Generation != requested.Generation.Value) return null;
+                    var desired = await context.DeploymentGenerations.AsNoTracking().SingleAsync(row =>
+                        row.DeploymentId == deployment && row.Generation == requested.Generation.Value, cancellationToken);
+                    var graph = DurableOperationGraphCodec.Decode(desired.GraphJson);
+                    returning = graph.ReusedResources.SingleOrDefault(item => item.Resource == owner.ResourceLocalId &&
+                        item.Reintroduced && item.ManagementId == managed.Id && item.SourceGeneration == managed.SourceGeneration);
+                    if (returning is null || graph.WorkloadUpdate?.Document.Release is null ||
+                        !InternalResourceStage.ProvisionedRelease(desired.Inputs(), graph)) return null;
+                    var verified = await InternalGenerationAuthority.RequireStageAsync(context, desired, cancellationToken);
+                    await InternalGenerationAuthority.RequireCurrentStageAsync(context, verified, cancellationToken, graph);
+                    var ready = await DurableAggregateCompletion.ReadAsync(context, verified, cancellationToken, internalResourceStage: true);
+                    if (ready is null || !ready.Resources.Any(item => item.ManagementId == managed.Id && item.Reintroduced &&
+                        !item.Retained && item.Resource == managed.Resource && item.SourceGeneration == managed.SourceGeneration)) return null;
+                }
                 var admitted = await DirectResourceAdmission.ReadAsync(context, managed, cancellationToken);
                 var node = admitted.OwnNodes.SingleOrDefault(item => item.Id == producer.OperationId);
                 if (node is null || node.Action != action || admitted.Inputs.Owned.Declaration.Type != action.Admission.ResourceContract) return null;
                 var terminal = await admitted.ReadTerminalAsync(context, expected, cancellationToken);
+                if (returning is not null && terminal?.EvidenceFingerprint != returning.EvidenceFingerprint) return null;
                 var saved = terminal?.Outputs.SingleOrDefault(row => row.OperationId == node.Id.Value && row.Contract == contract && row.Key == key);
                 if (saved is null) return null;
                 var confirmedOutput = new ExternalOperationOutput(saved.Contract, saved.Key, saved.Payload);

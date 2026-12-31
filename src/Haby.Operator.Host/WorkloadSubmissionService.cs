@@ -45,7 +45,7 @@ public sealed partial class ManifestOperatorService
         if (reply.CalculateSize() > 2097152) throw new RpcException(new Status(StatusCode.ResourceExhausted, "Submission response exceeds its bound."));
         return reply;
     }
-    private static WorkloadSubmissionProgress SubmissionSummary(Haby.Application.WorkloadSubmissionProgress value)
+    internal static WorkloadSubmissionProgress SubmissionSummary(Haby.Application.WorkloadSubmissionProgress value)
     {
         var progress = new WorkloadSubmissionProgress
         {
@@ -57,6 +57,7 @@ public sealed partial class ManifestOperatorService
             Total = value.Total,
             RetainedWorkloads = value.RetainedWorkloads
         };
+        if (value.RemovedWorkloads is { } removed) progress.RemovedWorkloads = removed;
         if (value.AppliedGeneration is { } applied) progress.AppliedGeneration = applied;
         if (value.ResourcesReady is { } resources) progress.ResourcesReadyId = resources.ToString();
         if (value.Submitted is { } submitted) progress.SubmittedId = submitted.ToString();

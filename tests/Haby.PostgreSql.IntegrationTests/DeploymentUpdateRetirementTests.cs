@@ -38,7 +38,9 @@ public sealed partial class DurableDeploymentPlanningTests
             if (ProgressDeadlineExceeded) obj["status"]!["conditions"] = System.Text.Json.Nodes.JsonNode.Parse("""
                 [{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded"}]
                 """);
-            return ValueTask.FromResult(DeploymentReadiness.Evaluate(obj, intent, saved));
+            var sample = DeploymentReadiness.Evaluate(obj, intent, saved);
+            if (sample.Outcome == RolloutOutcome.Ready) OnReady?.Invoke();
+            return ValueTask.FromResult(sample);
         }
         public async ValueTask<RecipientObservation> ObserveRecipientsAsync(InternalActionContext context, string intent, string receipt, RecipientObservationOptions options, CancellationToken token)
         {

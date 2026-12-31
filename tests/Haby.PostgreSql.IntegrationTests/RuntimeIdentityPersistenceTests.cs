@@ -27,25 +27,52 @@ public sealed partial class DurableDeploymentPlanningTests
     {
         private readonly InternalRuntimeIdentityAction adapter = new(null!);
         internal int Writes; internal int Reads; internal bool Exists; internal string Uid = "persisted-uid"; internal bool LoseResponse = false;
+        internal bool DistinctAccounts;
+        internal bool MismatchAudience;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, RuntimeAccountIntent> accounts = new();
         public InternalActionContract Contract => adapter.Contract;
         public bool ObservationRecovery => true;
         public bool RequiresPreparedConfiguration => true;
         public bool EstablishesIdentity => true;
+        public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+            adapter.DescribeOwnedObject(origin, intent, receipt);
         public InternalManagedTarget ManagedTarget(InternalActionContext context) => adapter.ManagedTarget(context);
         public string Prepare(InternalActionContext context) => adapter.Prepare(context);
         public bool Validate(InternalActionContext context, string payload) => adapter.Validate(context, payload);
         public bool ValidateReceipt(InternalActionContext context, string payload, string receipt, bool observation) => adapter.ValidateReceipt(context, payload, receipt, observation);
-        public InternalIdentityConfirmation IdentityConfirmation(InternalActionContext context, string payload, string receipt) => adapter.IdentityConfirmation(context, payload, receipt);
+        public InternalIdentityConfirmation IdentityConfirmation(InternalActionContext context, string payload, string receipt)
+        {
+            var confirmation = adapter.IdentityConfirmation(context, payload, receipt);
+            return MismatchAudience ? confirmation with { Audience = "foreign" } : confirmation;
+        }
         public ValueTask<InternalActionResult> ExecuteAsync(InternalActionContext context, string payload, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested(); Writes++; Exists = true;
+            token.ThrowIfCancellationRequested();
+            if (DistinctAccounts)
+            {
+                var intent = RuntimeIdentityCodec.Decode(payload);
+                Assert.Equal(context.ManagedIdentity, intent.ManagedWorkload);
+                Assert.True(accounts.TryAdd(intent.ManagedWorkload, intent));
+            }
+            Writes++; Exists = true;
             return ValueTask.FromResult(LoseResponse ? new InternalActionResult(InternalActionOutcome.Uncertain, "fixture-response-lost") : Result(payload, false));
         }
         public ValueTask<InternalActionResult> ObserveAsync(InternalActionContext context, string payload, CancellationToken token)
-        { token.ThrowIfCancellationRequested(); Reads++; return ValueTask.FromResult(Exists ? Result(payload, true) : new(InternalActionOutcome.NotConfirmed, "object-absent")); }
-        private InternalActionResult Result(string payload, bool observation) => new(InternalActionOutcome.Confirmed, "fixture-confirmed",
-            RuntimeIdentityCodec.Encode(new RuntimeAccountReceipt(RuntimeIdentityCodec.Decode(payload), Uid, false,
-                observation ? ConfirmationSource.Observation : ConfirmationSource.Response)));
+        {
+            token.ThrowIfCancellationRequested();
+            Reads++;
+            var exists = DistinctAccounts ? accounts.TryGetValue(context.ManagedIdentity, out var intent) &&
+                intent == RuntimeIdentityCodec.Decode(payload) : Exists;
+            return ValueTask.FromResult(exists ? Result(payload, true) : new(InternalActionOutcome.NotConfirmed, "object-absent"));
+        }
+        private InternalActionResult Result(string payload, bool observation)
+        {
+            var intent = RuntimeIdentityCodec.Decode(payload);
+            return new(InternalActionOutcome.Confirmed, "fixture-confirmed",
+                RuntimeIdentityCodec.Encode(new RuntimeAccountReceipt(intent,
+                    DistinctAccounts ? "account-" + intent.ManagedWorkload.ToString("N") : Uid, false,
+                    observation ? ConfirmationSource.Observation : ConfirmationSource.Response)));
+        }
     }
     [Theory]
     [InlineData(true)]

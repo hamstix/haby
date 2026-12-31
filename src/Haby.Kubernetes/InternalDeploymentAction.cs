@@ -9,8 +9,39 @@ namespace Haby.Kubernetes;
 /// <summary>Internal exact CREATE or bounded same-identity UPDATE adapter. The UPDATE
 /// registration requires catalog-verified original inputs and generation authority.</summary>
 internal sealed class InternalDeploymentAction(ISecretStore secrets,
-    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner, IInternalWorkloadMaintenance, IReplacementObserver
+    Func<KubernetesConnection, DeploymentKernel>? fixtureKernel = null, bool update = false, Action<DeploymentRecipientDiagnostic>? recipientDiagnostic = null, bool adoption = false) : IInternalActionHandler, IInternalReadinessHandler, IInternalWorkloadUpdatePlanner, IInternalRecipientObserver, IInternalWorkloadCorrectionPlanner, IInternalWorkloadAdoptionPlanner, IInternalWorkloadMaintenance, IReplacementObserver, IInternalRemovalPlanner
 {
+    public void ValidateRemovalObservation(ConfirmedWorkloadFact fact, DurableActionPayload observation) =>
+        _ = RemovalSnapshot.Decode(observation, DeploymentIntents.Decode(fact.Intent), DeploymentIntents.DecodeReceipt(fact.Receipt));
+
+    public async Task<DurableActionPayload> ObserveRemovalAsync(InternalActionContext context,
+        WorkloadMaintenanceBaseline? maintenance, WorkloadObjectTarget[] targets, WorkloadUpdateObject[] active, CancellationToken token)
+    {
+        if (context.ConfirmedFact is not { } fact || fact.Operation != context.Key ||
+            fact.ManagedIdentity != context.ManagedIdentity || fact.Marker != context.Marker)
+            throw new InvalidDataException("Retirement authority missing.");
+        var planned = DeploymentIntents.Decode(fact.Intent);
+        var saved = DeploymentIntents.DecodeReceipt(fact.Receipt);
+        if (planned.Owner.ToString() != context.Key.DeploymentId.ToString() ||
+            planned.ManagedWorkload != context.ManagedIdentity || planned.Operation != context.Marker ||
+            planned.TargetGeneration != context.Key.Generation.Value ||
+            planned.Binding != new KubernetesBinding(context.Provider.Environment.ToString(), context.Provider.Instance.ToString(),
+                context.Provider.Configuration.Value, context.Provider.Implementation.Value))
+            throw new InvalidDataException("Retirement target differs.");
+        var configuration = new KubernetesProviderConfigurationCodec().DecodeTyped(context.Configuration.PayloadJson);
+        if (configuration.Tls.Mode == KubernetesTlsMode.Insecure) throw new InvalidDataException("Authenticated target required.");
+        try
+        {
+            using var access = await KubernetesClientFactory.CreateAccess(context.Provider.Environment, configuration, secrets, token,
+                handlers: [new BoundedRecipientResponse(NamedServiceExclusivity.MaximumResponseBytes)]);
+            return await RemovalPreflight.ObserveAsync(access.Client, planned, saved, maintenance, targets, token,
+                ct => KubernetesAdoptionObjects.ConfirmRemovalDependenciesAsync(access.Client, context, saved, active, ct));
+        }
+        catch (Exception error) when (error is k8s.Autorest.HttpOperationException or HttpRequestException or
+            ArgumentException or InvalidOperationException or System.Text.Json.JsonException or FormatException or OverflowException or IOException)
+        { throw new InvalidDataException("Removal observation unavailable."); }
+    }
+
     public async ValueTask<ObservedWorkloadAcquisition> ObserveProgressAsync(ReplacementProgress progress, CancellationToken token)
     {
         if (update || adoption) throw new InvalidDataException("Replacement observation unavailable.");
@@ -59,10 +90,16 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     public CorrectiveReplicaDelta? SupersedingReplicas(DurableActionPayload delta, WorkloadMaintenanceBaseline scale) =>
         DeploymentImageUpdate.SupersedingReplicas(delta, scale);
 
+    public bool SupportsDisjointResourceRelease(DurablePlanningInputs source, DurablePlanningInputs target,
+        WorkloadComposition release, IReadOnlyList<string> removed, IReadOnlyList<string> restored) =>
+        release.Shared.IsEmpty && (release.ProvisionedTransition ? removed.Count + restored.Count == 0 : (removed.Count > 0) != (restored.Count > 0)) &&
+        WorkloadUpdateInputs.SameReleaseSettings(source, target, release, removed, restored);
+
     public bool SameDeploymentSettings(InternalActionContext previous, DurablePlanningInputs target, string targetVersion)
     {
         if (previous.Subject is not ProviderInput.Workload subject ||
-            !WorkloadUpdateInputs.SameApartFromDeploymentSettings(previous.Inputs, target)) return false;
+            !(previous.ReleaseComposition is null ? WorkloadUpdateInputs.SameApartFromDeploymentSettings(previous.Inputs, target) :
+                WorkloadUpdateInputs.SameReleaseSettings(previous, target))) return false;
         var before = DeploymentIntents.ProjectionFor(Resolve(previous));
         var after = DeploymentIntents.ProjectionFor(Resolve(target, targetVersion, subject));
         if (previous.MaintenanceTarget?.StopReference is not null) before = before with { Replicas = after.Replicas };
@@ -202,6 +239,8 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
             await KubernetesAdoptionObjects.ConfirmDependenciesAsync(client, original, ct, admission);
         };
     }
+    public WorkloadObjectTarget DescribeOwnedObject(OwnedObjectOrigin origin, string intent, string receipt) =>
+        KubernetesRemovalReview.Deployment(origin, intent, receipt);
     public InternalManagedTarget ManagedTarget(InternalActionContext context) => RuntimeIdentityCodec.Target(Resolve(context));
     public string Prepare(InternalActionContext context)
     {
@@ -331,7 +370,6 @@ internal sealed class InternalDeploymentAction(ISecretStore secrets,
     }
     public InternalObjectConfirmation? ObjectConfirmation(InternalActionContext context, string payload, string receipt)
     {
-        if (!update && !adoption && DeploymentIntents.Decode(payload).Target.Runtime is null) return null;
         var decoded = DeploymentIntents.DecodeReceipt(receipt);
         if (!ValidateReceipt(context, payload, receipt, decoded.Source == ConfirmationSource.Observation)) throw new InvalidDataException("Deployment receipt invalid.");
         return new("deployment", Contract.OutputContract, 4, receipt, decoded.Uid);
